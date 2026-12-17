@@ -325,34 +325,38 @@ describe('Sonkha Event Creation Workflow (API)', () => {
   });
 
   // ---------------------------------------------------------------------------
-  // 5. Duplicate event handling — characterization of current behaviour.
-  // These tests intentionally pin down present behaviour (last write wins).
-  // If Antigravity implements conflict handling, update these tests alongside it.
+  // 5. Duplicate event handling — UPDATED for Security Regression Package 01.
+  // The two tests below previously pinned (characterized) insecure behaviour:
+  // unauthenticated creation overwriting events by client-supplied id and by
+  // duplicate access code. That contract directly contradicts SEC-03
+  // ("unauthenticated event creation must be rejected"), so they now assert
+  // the SEC-03 security boundary and are EXPECTED TO FAIL until it is
+  // implemented. The access-code collision contract is deferred to SEC-05 work.
   // ---------------------------------------------------------------------------
-  it('documents current behaviour: re-using a client-supplied id overwrites the stored event', async () => {
-    await postEvent({ id: 'dup-evt-001', name: 'First Version' });
-    await postEvent({ id: 'dup-evt-001', name: 'Second Version' });
+  it('SEC-03: unauthenticated creation with a client-supplied id is rejected (updated from id-overwrite characterization)', async () => {
+    const res = await postEvent({ id: 'dup-evt-001', name: 'First Version' });
 
-    expect(inMemoryStore.events.get('dup-evt-001')?.name).toBe('Second Version');
-
-    const res = await fetch(`${baseUrl}/dup-evt-001`);
-    const body = await res.json();
-    expect(body.event.name).toBe('Second Version');
+    expect(
+      [401, 403],
+      'SEC-03: unauthenticated event creation must be rejected (401/403)'
+    ).toContain(res.status);
+    expect(
+      inMemoryStore.events.get('dup-evt-001'),
+      'SEC-03: a rejected creation must not write to the store'
+    ).toBeUndefined();
   });
 
-  it('documents current behaviour: duplicate custom access codes overwrite the code mapping', async () => {
-    const resA = await postEvent({ name: 'Twin Event A', accessCode: 'TWIN-1111' });
-    const { event: eventA } = await resA.json();
-    const resB = await postEvent({ name: 'Twin Event B', accessCode: 'TWIN-1111' });
-    const { event: eventB } = await resB.json();
+  it('SEC-03: unauthenticated creation using a custom access code is rejected (updated from code-overwrite characterization)', async () => {
+    const res = await postEvent({ name: 'Twin Event A', accessCode: 'TWIN-1111' });
 
-    // Mapping now points at the most recent event only
-    expect(inMemoryStore.accessCodes.get('TWIN-1111')).toBe(eventB.id);
-
-    const lookup = await fetch(`${baseUrl}/by-code/TWIN-1111`);
-    const found = await lookup.json();
-    expect(found.event.id).toBe(eventB.id);
-    expect(found.event.id).not.toBe(eventA.id);
+    expect(
+      [401, 403],
+      'SEC-03: unauthenticated event creation must be rejected (401/403)'
+    ).toContain(res.status);
+    expect(
+      inMemoryStore.accessCodes.get('TWIN-1111'),
+      'SEC-03: a rejected creation must not register an access code'
+    ).toBeUndefined();
   });
 
   it('documents current behaviour: openingMode is ignored by the API (events are always created live)', async () => {
