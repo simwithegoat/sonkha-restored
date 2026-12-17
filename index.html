@@ -1,0 +1,46 @@
+<!doctype html>
+<html lang="en" class="bg-white" style="background-color: #FFFFFF; color-scheme: light;">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+    <meta name="color-scheme" content="light" />
+    <title>Sonkha — Gather every moment</title>
+    <meta name="description" content="Gather every moment. The photographer documents the event. Sonkha documents what everyone else experienced." />
+    <meta property="og:title" content="Sonkha — Gather every moment" />
+    <meta property="og:description" content="Gather every moment. Effortless event photo sharing where guests contribute to shared albums without mandatory accounts." />
+    <meta property="og:type" content="website" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="theme-color" content="#FFFFFF" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="default" />
+    <meta name="apple-mobile-web-app-title" content="Sonkha" />
+    <link rel="icon" type="image/svg+xml" href="/icon.svg" />
+    <link rel="manifest" href="/manifest.json" />
+    <link rel="apple-touch-icon" href="/icon.svg" />
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&family=Playfair+Display:ital,wght@0,500;0,600;0,700;1,600&display=swap" rel="stylesheet">
+    <script>
+      // Clear any stale Service Workers or CacheStorage that may cache old dark assets
+      if ('serviceWorker' in navigator) {
+        navigator.serviceWorker.getRegistrations().then(function(regs) {
+          for (var i = 0; i < regs.length; i++) {
+            regs[i].unregister();
+          }
+        });
+      }
+      if ('caches' in window) {
+        caches.keys().then(function(names) {
+          for (var i = 0; i < names.length; i++) {
+            caches.delete(names[i]);
+          }
+        });
+      }
+    </script>
+  </head>
+  <body class="bg-white text-[#4A423C] antialiased selection:bg-[#D96A45]/20 selection:text-[#D96A45]" style="background-color: #FFFFFF; min-height: 100%;">
+    <div id="root" style="background-color: #FFFFFF; min-height: 100%;"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>
+

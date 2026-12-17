@@ -1,0 +1,6 @@
+{
+  "name": "Sonkha",
+  "description": "Gather every moment. Mobile-first event photo sharing where guests contribute effortlessly to shared event albums without mandatory accounts.",
+  "requestFramePermissions": ["camera"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
