@@ -184,6 +184,15 @@ guestsRouter.post('/recover', (req: Request, res: Response) => {
     success: true,
     message: 'Participation restored successfully.',
     token,
-    session: matchedSession,
+    // Phase A.1 (F3): never expose internal credential material (tokenHash,
+    // phoneNumberHash). Return only the safe public session shape used by
+    // /join and /me.
+    session: {
+      id: matchedSession.id,
+      eventId: matchedSession.eventId,
+      displayName: matchedSession.displayName,
+      isVerified: matchedSession.isVerified,
+      createdAt: matchedSession.createdAt,
+    },
   });
 });

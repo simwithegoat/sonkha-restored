@@ -10,6 +10,69 @@ export const contributionsRouter = Router();
 const ALLOWED_MIME_TYPES = new Set(['image/jpeg', 'image/png', 'image/webp', 'image/heic', 'image/heif']);
 const MAX_BYTE_SIZE = 25 * 1024 * 1024; // 25 MB
 
+// Phase A.1 media validation: content is decided by MAGIC BYTES, never by the
+// client-supplied MIME type or filename. The stored MIME metadata is derived
+// from the sniffed signature.
+
+/** Common browser alias normalized before allowlist/family checks. */
+function normalizeDeclaredMime(mime: string): string {
+  const lower = mime.toLowerCase().trim();
+  return lower === 'image/jpg' ? 'image/jpeg' : lower;
+}
+
+/**
+ * Identify an image from its file signature (magic bytes).
+ * Returns the canonical content-derived MIME type, or null when the bytes are
+ * not a supported image (HTML, SVG, XML, text, garbage, truncated headers).
+ */
+function sniffImageMime(buffer: Buffer): string | null {
+  // JPEG: FF D8 FF
+  if (buffer.length >= 3 && buffer[0] === 0xff && buffer[1] === 0xd8 && buffer[2] === 0xff) {
+    return 'image/jpeg';
+  }
+  // PNG: 89 50 4E 47 0D 0A 1A 0A
+  if (
+    buffer.length >= 8 &&
+    buffer[0] === 0x89 && buffer[1] === 0x50 && buffer[2] === 0x4e && buffer[3] === 0x47 &&
+    buffer[4] === 0x0d && buffer[5] === 0x0a && buffer[6] === 0x1a && buffer[7] === 0x0a
+  ) {
+    return 'image/png';
+  }
+  // WEBP: "RIFF" .... "WEBP"
+  if (
+    buffer.length >= 12 &&
+    buffer.toString('ascii', 0, 4) === 'RIFF' &&
+    buffer.toString('ascii', 8, 12) === 'WEBP'
+  ) {
+    return 'image/webp';
+  }
+  // HEIC/HEIF: ISO-BMFF "ftyp" box at offset 4 with an image brand
+  if (buffer.length >= 12 && buffer.toString('ascii', 4, 8) === 'ftyp') {
+    const brand = buffer.toString('ascii', 8, 12);
+    if (brand === 'heic' || brand === 'heix' || brand === 'hevc' || brand === 'hevx' ||
+        brand === 'heim' || brand === 'heis' || brand === 'hevm' || brand === 'hevs') {
+      return 'image/heic';
+    }
+    if (brand === 'mif1' || brand === 'msf1' || brand === 'heif') {
+      return 'image/heif';
+    }
+    return null;
+  }
+  return null;
+}
+
+/** Comparison family so HEIC/HEIF (and the image/jpg alias) tolerate each other. */
+function mimeFamily(mime: string): string | null {
+  switch (mime) {
+    case 'image/jpeg': return 'jpeg';
+    case 'image/png': return 'png';
+    case 'image/webp': return 'webp';
+    case 'image/heic':
+    case 'image/heif': return 'heic';
+    default: return null;
+  }
+}
+
 export const PENDING_UPLOAD_TTL_MS = 15 * 60 * 1000; // 15 minutes
 
 // Helper: release abandoned pending upload reservations
@@ -176,7 +239,7 @@ contributionsRouter.post('/upload-intent', (req: Request, res: Response) => {
     caption,
   } = req.body;
 
-  if (!eventId || !idempotencyKey) {
+  if (!eventId || typeof idempotencyKey !== 'string' || !idempotencyKey) {
     return res.status(400).json({ error: 'eventId and idempotencyKey are required' });
   }
 
@@ -254,9 +317,14 @@ contributionsRouter.post('/upload-intent', (req: Request, res: Response) => {
   contributorName = session.displayName;
   role = 'guest';
 
-  // Idempotency check: if this key was already registered for this event
+  // Phase A.1 (G2): idempotency is scoped to the RESOLVED (canonical) event id
+  // AND the authenticated guest session. A key used by another guest never
+  // resolves to that guest's contribution: no cross-guest replay, no key
+  // squatting, and no foreign contribution IDs in any response. Legitimate
+  // retries by the same guest — including via an access-code alias — still
+  // resolve to their own reservation.
   const existing = Array.from(inMemoryStore.contributions.values())
-    .find(c => c.eventId === eventId && c.idempotencyKey === idempotencyKey);
+    .find(c => c.eventId === event.id && c.guestSessionId === session.id && c.idempotencyKey === idempotencyKey);
 
   if (existing) {
     return res.json({
@@ -270,7 +338,7 @@ contributionsRouter.post('/upload-intent', (req: Request, res: Response) => {
 
   // Per-guest limit check (ONLY applies to guests, never hosts or managers)
   if (role === 'guest' && guestSessionId) {
-    const activeCount = getGuestActiveCount(guestSessionId, eventId);
+    const activeCount = getGuestActiveCount(guestSessionId, event.id);
     if (activeCount >= event.maxContributionsPerGuest) {
       return res.status(429).json({
         error: `You have reached your limit of ${event.maxContributionsPerGuest} photos. Remove an existing photo to share another.`,
@@ -282,7 +350,7 @@ contributionsRouter.post('/upload-intent', (req: Request, res: Response) => {
   }
 
   // Atomic event capacity check (all accepted/pending contributions count toward event capacity)
-  const capacityStats = getEventCapacityStats(eventId);
+  const capacityStats = getEventCapacityStats(event.id);
   if (!capacityStats || capacityStats.isFullyExhausted) {
     return res.status(429).json({
       error: 'The album has reached maximum capacity. The organizers have been notified.',
@@ -299,18 +367,18 @@ contributionsRouter.post('/upload-intent', (req: Request, res: Response) => {
     return res.status(400).json({ error: 'File size exceeds maximum limit of 25MB.' });
   }
 
-  // Register contribution in 'pending_upload' state
+  // Register contribution in 'pending_upload' state (canonical event id)
   const contributionId = crypto.randomUUID();
   const contribution: Contribution = {
     id: contributionId,
-    eventId,
+    eventId: event.id,
     guestSessionId,
     userId,
     contributorRole: role,
     contributorName,
     idempotencyKey,
     state: 'pending_upload',
-    storagePath: `events/${eventId}/${contributionId}`,
+    storagePath: `events/${event.id}/${contributionId}`,
     fileName: fileName || 'photo.jpg',
     mimeType: mimeType || 'image/jpeg',
     byteSize: byteSize || 0,
@@ -332,13 +400,33 @@ contributionsRouter.post('/upload-intent', (req: Request, res: Response) => {
 
 // POST /api/contributions/:id/confirm
 // Server confirmation of acceptance. Photo is NOT marked accepted until confirmed.
+// Phase A.1 (G3): confirmation requires the OWNING guest's validated token.
+// The contribution's session and event come from the stored contribution, never
+// from the request body. Deleted/rejected contributions can never be confirmed
+// (no state resurrection), accepted ones are never overwritten, and media must
+// pass content-based validation (magic bytes) before anything is stored.
 contributionsRouter.post('/:id/confirm', (req: Request, res: Response) => {
   const contribution = inMemoryStore.contributions.get(req.params.id);
   if (!contribution) {
     return res.status(404).json({ error: 'Contribution intent not found' });
   }
 
-  // Idempotency: if already confirmed accepted, return existing acceptance
+  // Identity: valid guest token only — body token first, then Authorization
+  // header / cookie (same precedence as upload-intent and remove).
+  const rawBody = (req.body ?? {}) as Record<string, unknown>;
+  const bodyToken = typeof rawBody.token === 'string' ? rawBody.token : undefined;
+  const effectiveToken = bodyToken || extractGuestToken(req);
+  const session = effectiveToken ? validateGuestSession(effectiveToken, contribution.eventId) : null;
+  if (!session) {
+    return res.status(401).json({ error: 'Authentication required to confirm an upload.' });
+  }
+  // Ownership: the confirming session must own the pending contribution.
+  if (session.id !== contribution.guestSessionId) {
+    return res.status(403).json({ error: 'You are not authorized to confirm this upload.' });
+  }
+
+  // State machine: idempotent re-confirm of an accepted contribution (legit
+  // client retry — never overwrites media), hard block on deleted/rejected.
   if (contribution.state === 'accepted') {
     const stats = getEventCapacityStats(contribution.eventId);
     return res.json({
@@ -353,24 +441,49 @@ contributionsRouter.post('/:id/confirm', (req: Request, res: Response) => {
       stats,
     });
   }
-
-  const { fileDataUrl, width, height } = req.body;
-
-  // Store file in memory or storage
-  if (fileDataUrl && fileDataUrl.startsWith('data:')) {
-    const matches = fileDataUrl.match(/^data:([A-Za-z-+\/]+);base64,(.+)$/);
-    if (matches && matches.length === 3) {
-      const mime = matches[1];
-      const buffer = Buffer.from(matches[2], 'base64');
-      inMemoryStore.mediaStorage.set(contribution.id, {
-        buffer,
-        mimeType: mime,
-        fileName: contribution.fileName,
-      });
-      contribution.byteSize = buffer.length;
-      contribution.mimeType = mime;
-    }
+  if (contribution.state === 'deleted' || contribution.state === 'rejected') {
+    return res.status(409).json({
+      error: 'This contribution can no longer be confirmed.',
+      code: 'CONTRIBUTION_NOT_CONFIRMABLE',
+    });
   }
+
+  const { fileDataUrl, width, height } = rawBody as {
+    fileDataUrl?: unknown; width?: number; height?: number;
+  };
+
+  // Media is mandatory and decided by CONTENT (magic bytes). The stored MIME
+  // type is derived from the sniffed signature — never from client claims.
+  if (typeof fileDataUrl !== 'string' || !fileDataUrl.startsWith('data:')) {
+    return res.status(400).json({ error: 'A media data URL is required to confirm an upload.' });
+  }
+  const matches = fileDataUrl.match(/^data:([A-Za-z-+\/]+);base64,(.+)$/);
+  if (!matches || matches.length !== 3) {
+    return res.status(400).json({ error: 'Malformed media payload.' });
+  }
+  const declaredMime = normalizeDeclaredMime(matches[1]);
+  if (!ALLOWED_MIME_TYPES.has(declaredMime)) {
+    return res.status(415).json({ error: 'Unsupported file type. Only JPEG, PNG, WebP, and HEIC are accepted.' });
+  }
+  const buffer = Buffer.from(matches[2], 'base64');
+  if (buffer.length === 0) {
+    return res.status(400).json({ error: 'Empty media payload.' });
+  }
+  if (buffer.length > MAX_BYTE_SIZE) {
+    return res.status(413).json({ error: 'File size exceeds maximum limit of 25MB.' });
+  }
+  const sniffedMime = sniffImageMime(buffer);
+  if (!sniffedMime || mimeFamily(sniffedMime) !== mimeFamily(declaredMime)) {
+    return res.status(415).json({ error: 'File content does not match a supported image format.' });
+  }
+
+  inMemoryStore.mediaStorage.set(contribution.id, {
+    buffer,
+    mimeType: sniffedMime,
+    fileName: contribution.fileName,
+  });
+  contribution.byteSize = buffer.length;
+  contribution.mimeType = sniffedMime;
 
   if (width) contribution.width = width;
   if (height) contribution.height = height;
