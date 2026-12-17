@@ -77,9 +77,16 @@ describe('SEC-02: upload confirmation must reject hostile payloads; media must b
     demoEvent = seedDefaultEventIfNeeded();
   });
 
-  /** Reserve a real pending contribution via the real upload-intent route. */
+  /**
+   * Reserve a real pending contribution via the real upload-intent route.
+   * Fixture note (Phase A.1): confirmation is now authorized, so the fixture
+   * carries the reserving guest's real token — payload-rejection assertions
+   * are unchanged.
+   */
+  let fixtureToken = '';
   async function reserveIntent(key: string, declaredMime = 'image/jpeg', declaredSize = 631): Promise<string> {
     const guest = createGuestSession(demoEvent.id, 'Upload Guest');
+    fixtureToken = guest.token;
     const res = await fetch(`${base}/upload-intent`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -101,7 +108,7 @@ describe('SEC-02: upload confirmation must reject hostile payloads; media must b
     return fetch(`${base}/${contributionId}/confirm`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ fileDataUrl, width: 1, height: 1 }),
+      body: JSON.stringify({ fileDataUrl, width: 1, height: 1, token: fixtureToken }),
     });
   }
 

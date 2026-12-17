@@ -130,10 +130,12 @@ describe('SEC-02 (media endpoints): media and placeholders must never execute un
     });
     expect(intent.status).toBe(201);
     const { contributionId } = await intent.json();
+    // Fixture note (Phase A.1): confirmation is now authorized — pass the same
+    // guest token the fixture already holds. Assertion sets are unchanged.
     const confirm = await fetch(`${base}/api/contributions/${contributionId}/confirm`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(fileDataUrl ? { fileDataUrl, width: 1, height: 1 } : {}),
+      body: JSON.stringify(fileDataUrl ? { fileDataUrl, width: 1, height: 1, token } : { token }),
     });
     return { contributionId: contributionId as string, confirmStatus: confirm.status };
   }

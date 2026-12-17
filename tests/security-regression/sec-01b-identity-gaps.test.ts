@@ -73,11 +73,13 @@ describe('SEC-01 (Phase A): guest identity derives exclusively from validated to
     });
   }
 
-  async function confirm(contributionId: string) {
+  // Fixture note (Phase A.1): confirmation is now authorized — the confirming
+  // guest's real token must accompany the request (assertions are unchanged).
+  async function confirm(contributionId: string, token: string) {
     return fetch(`${base}/${contributionId}/confirm`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ fileDataUrl: REAL_JPEG_DATA_URL, width: 1, height: 1 }),
+      body: JSON.stringify({ fileDataUrl: REAL_JPEG_DATA_URL, width: 1, height: 1, token }),
     });
   }
 
@@ -168,7 +170,7 @@ describe('SEC-01 (Phase A): guest identity derives exclusively from validated to
       byteSize: 100,
     });
     const { contributionId } = await intent.json();
-    await confirm(contributionId);
+    await confirm(contributionId, owner.token);
 
     // Attacker knows the owner's session id but has no token
     const res = await remove(contributionId, { guestSessionId: owner.session.id });
@@ -187,7 +189,7 @@ describe('SEC-01 (Phase A): guest identity derives exclusively from validated to
       byteSize: 100,
     });
     const { contributionId } = await intent.json();
-    await confirm(contributionId);
+    await confirm(contributionId, owner.token);
 
     const other = createGuestSession(demoEvent.id, 'Other');
     const res = await remove(contributionId, {
@@ -210,7 +212,7 @@ describe('SEC-01 (Phase A): guest identity derives exclusively from validated to
       byteSize: 100,
     });
     const { contributionId } = await intent.json();
-    await confirm(contributionId);
+    await confirm(contributionId, owner.token);
 
     const otherEvent = { ...demoEvent, id: 'other-evt-002' };
     inMemoryStore.events.set(otherEvent.id, otherEvent);
@@ -232,7 +234,7 @@ describe('SEC-01 (Phase A): guest identity derives exclusively from validated to
       byteSize: 100,
     });
     const { contributionId } = await intent.json();
-    await confirm(contributionId);
+    await confirm(contributionId, owner.token);
 
     // Attacker passes the victim's session id as a query parameter
     const res = await list(`eventId=${demoEvent.id}&guestSessionId=${owner.session.id}`);
@@ -255,7 +257,7 @@ describe('SEC-01 (Phase A): guest identity derives exclusively from validated to
       byteSize: 100,
     });
     const { contributionId } = await intent.json();
-    await confirm(contributionId);
+    await confirm(contributionId, owner.token);
 
     const res = await fetch(`${base}/?eventId=${demoEvent.id}`, {
       headers: { Authorization: `Bearer ${owner.token}` },
