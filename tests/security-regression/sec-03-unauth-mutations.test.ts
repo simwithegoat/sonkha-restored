@@ -133,4 +133,48 @@ describe('SEC-03: unauthenticated event creation and mutation must be rejected',
       'SEC-03.5: a rejected manager addition must not create a membership record'
     ).toBe(before);
   });
+
+  it('SEC-03.6: unauthenticated creation with a client-supplied id must not overwrite a stored event', async () => {
+    // Regression vector moved from tests/event-creation.test.ts (revision 2):
+    // an unauthenticated attacker must never overwrite an existing event by
+    // re-supplying its client-chosen id. (Duplicate-id COLLISION semantics for
+    // authenticated creation are deferred — see the skipped placeholders in
+    // tests/event-creation.test.ts.)
+    inMemoryStore.events.set('dup-evt-001', { ...demoEvent, id: 'dup-evt-001', name: 'First Version', accessCode: 'DUP-0001' });
+    const before = inMemoryStore.events.size;
+
+    const res = await post('/', { id: 'dup-evt-001', name: 'Hijacked Version' });
+
+    expect(
+      [401, 403],
+      'SEC-03.6: unauthenticated event creation must be rejected (401/403)'
+    ).toContain(res.status);
+    expect(
+      inMemoryStore.events.get('dup-evt-001')?.name,
+      'SEC-03.6: a rejected creation must not overwrite the stored event'
+    ).toBe('First Version');
+    expect(inMemoryStore.events.size, 'SEC-03.6: a rejected creation must not add events').toBe(before);
+  });
+
+  it('SEC-03.7: unauthenticated creation using a custom access code must not hijack the code mapping', async () => {
+    // Regression vector moved from tests/event-creation.test.ts (revision 2):
+    // an unauthenticated attacker must never register or redirect an access
+    // code. (Duplicate-code COLLISION semantics for authenticated creation are
+    // deferred — see the skipped placeholders in tests/event-creation.test.ts.)
+    inMemoryStore.events.set('seeded-evt-a', { ...demoEvent, id: 'seeded-evt-a', name: 'Seeded Event A' });
+    inMemoryStore.accessCodes.set('TWIN-1111', 'seeded-evt-a');
+    const before = inMemoryStore.events.size;
+
+    const res = await post('/', { name: 'Twin Event B', accessCode: 'TWIN-1111' });
+
+    expect(
+      [401, 403],
+      'SEC-03.7: unauthenticated event creation must be rejected (401/403)'
+    ).toContain(res.status);
+    expect(
+      inMemoryStore.accessCodes.get('TWIN-1111'),
+      'SEC-03.7: a rejected creation must not hijack the access-code mapping'
+    ).toBe('seeded-evt-a');
+    expect(inMemoryStore.events.size, 'SEC-03.7: a rejected creation must not add events').toBe(before);
+  });
 });

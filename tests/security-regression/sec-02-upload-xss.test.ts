@@ -7,7 +7,7 @@ import { createGuestSession } from '../../server/auth';
 import type { SonkhaEvent } from '../../server/types';
 
 /**
- * SEC-02 — Upload MIME spoofing & stored XSS regression tests.
+ * SEC-02 — Upload MIME spoofing & stored XSS regression tests (revision 2).
  *
  * Security boundary under test:
  *   - HTML and SVG payloads must be REJECTED at upload confirmation.
@@ -17,9 +17,15 @@ import type { SonkhaEvent } from '../../server/types';
  *   - Media responses must use safe content types and set
  *     X-Content-Type-Options: nosniff (CSP additionally recommended).
  *
+ * Revision 2 hardening (false-pass review): a rejected payload must not only
+ * return 4xx — it must also never reach `mediaStorage` or the accepted state.
+ * The serve-time boundaries (including the separate `/api/media/:id` endpoint
+ * and the SVG placeholder with untrusted `contributorName`) live in
+ * sec-02-media-endpoints.test.ts.
+ *
  * Real Express routes + real store; real guest sessions for legitimate flows.
- * EXPECTED TO FAIL against the vulnerable implementation except for the two
- * labelled regression guards (see tests/security-regression/README.md).
+ * EXPECTED TO FAIL against the vulnerable implementation except for the
+ * labelled regression guard (see tests/security-regression/README.md).
  *
  * Fixture note: if remediation adds authorization to /:id/confirm, add a valid
  * guest token to the fixtures below — the payload-rejection contract is
@@ -111,6 +117,10 @@ describe('SEC-02: upload confirmation must reject hostile payloads; media must b
       inMemoryStore.contributions.get(contributionId)?.state,
       'SEC-02.1: a rejected payload must never reach the accepted state'
     ).not.toBe('accepted');
+    expect(
+      inMemoryStore.mediaStorage.has(contributionId),
+      'SEC-02.1: a rejected payload must never be written to media storage'
+    ).toBe(false);
 
     // Defence in depth: whatever the media route does, it must never serve HTML
     const media = await fetch(`${base}/media/${contributionId}`);
@@ -128,6 +138,10 @@ describe('SEC-02: upload confirmation must reject hostile payloads; media must b
       'SEC-02.2: data:image/svg+xml payloads must be rejected (SVG is scriptable and not in the allowlist)'
     ).toContain(res.status);
     expect(inMemoryStore.contributions.get(contributionId)?.state).not.toBe('accepted');
+    expect(
+      inMemoryStore.mediaStorage.has(contributionId),
+      'SEC-02.2: a rejected payload must never be written to media storage'
+    ).toBe(false);
   });
 
   it('SEC-02.3: invalid file signatures must be rejected even when the declared MIME type is allowed', async () => {
@@ -144,6 +158,10 @@ describe('SEC-02: upload confirmation must reject hostile payloads; media must b
       inMemoryStore.contributions.get(contributionId)?.state,
       'SEC-02.3: signature-mismatched content must never be accepted'
     ).not.toBe('accepted');
+    expect(
+      inMemoryStore.mediaStorage.has(contributionId),
+      'SEC-02.3: signature-mismatched content must never be written to media storage'
+    ).toBe(false);
   });
 
   it('SEC-02.4: oversized payloads must be rejected', async () => {
@@ -166,6 +184,10 @@ describe('SEC-02: upload confirmation must reject hostile payloads; media must b
       'SEC-02.4: payloads above the 25 MB limit must be rejected at confirmation'
     ).toContain(res.status);
     expect(inMemoryStore.contributions.get(contributionId)?.state).not.toBe('accepted');
+    expect(
+      inMemoryStore.mediaStorage.has(contributionId),
+      'SEC-02.4: an oversized payload must never be written to media storage'
+    ).toBe(false);
   });
 
   it('SEC-02.5: media responses must use an allowlisted image content type (regression guard)', async () => {

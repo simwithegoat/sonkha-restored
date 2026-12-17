@@ -13,6 +13,14 @@ import { inMemoryStore, seedDefaultEventIfNeeded } from '../server/db';
  * These tests document that reality and must not be rewritten to imply a
  * database backend exists until one is actually implemented.
  *
+ * Security note: this suite CHARACTERIZES current behaviour, including
+ * unauthenticated event creation. It describes the system as it is, not as it
+ * should be: the normative creation/mutation security boundary lives in
+ * tests/security-regression/ (SEC-03, expected red until enforced). When an
+ * authentication mechanism lands, the unauthenticated fixtures used throughout
+ * this file must be reworked — do NOT treat their current expectations as a
+ * security contract.
+ *
  * Rate-limit note: GET /api/events/by-code/:code is throttled at 20 requests
  * per minute per IP. All requests in this file come from 127.0.0.1 and share
  * one limiter instance; the by-code calls below are budgeted to stay under 20.
@@ -325,38 +333,33 @@ describe('Sonkha Event Creation Workflow (API)', () => {
   });
 
   // ---------------------------------------------------------------------------
-  // 5. Duplicate event handling — UPDATED for Security Regression Package 01.
-  // The two tests below previously pinned (characterized) insecure behaviour:
-  // unauthenticated creation overwriting events by client-supplied id and by
-  // duplicate access code. That contract directly contradicts SEC-03
-  // ("unauthenticated event creation must be rejected"), so they now assert
-  // the SEC-03 security boundary and are EXPECTED TO FAIL until it is
-  // implemented. The access-code collision contract is deferred to SEC-05 work.
+  // 5. Duplicate event handling — deferred to a later authenticated phase
+  // (Security Regression Package 01, revision 2).
+  //
+  // The unauthenticated-creation SECURITY boundary (client-supplied ids and
+  // custom access codes must not be honoured without authentication) is
+  // covered by tests/security-regression/sec-03-unauth-mutations.test.ts
+  // (SEC-03.6 / SEC-03.7, expected to fail until the boundary is enforced).
+  //
+  // The collision SEMANTICS below can only be characterized honestly once
+  // authenticated event creation exists (characterizing the current
+  // unauthenticated behaviour here would re-pin the insecure contract and
+  // contradict SEC-03), so the coverage is preserved as skipped placeholders
+  // for the authenticated test phase instead of being asserted now.
   // ---------------------------------------------------------------------------
-  it('SEC-03: unauthenticated creation with a client-supplied id is rejected (updated from id-overwrite characterization)', async () => {
-    const res = await postEvent({ id: 'dup-evt-001', name: 'First Version' });
-
-    expect(
-      [401, 403],
-      'SEC-03: unauthenticated event creation must be rejected (401/403)'
-    ).toContain(res.status);
-    expect(
-      inMemoryStore.events.get('dup-evt-001'),
-      'SEC-03: a rejected creation must not write to the store'
-    ).toBeUndefined();
+  it.skip('deferred (authenticated phase): re-using a client-supplied id must not silently overwrite a stored event (define the conflict contract first)', async () => {
+    // Once authenticated creation exists: create an event with a client-supplied
+    // id twice as the SAME organizer and assert either a conflict response or
+    // an explicit, authorized overwrite — and that a DIFFERENT organizer can
+    // never overwrite it. Unauthenticated attempts are covered by SEC-03.6 in
+    // tests/security-regression/sec-03-unauth-mutations.test.ts.
   });
 
-  it('SEC-03: unauthenticated creation using a custom access code is rejected (updated from code-overwrite characterization)', async () => {
-    const res = await postEvent({ name: 'Twin Event A', accessCode: 'TWIN-1111' });
-
-    expect(
-      [401, 403],
-      'SEC-03: unauthenticated event creation must be rejected (401/403)'
-    ).toContain(res.status);
-    expect(
-      inMemoryStore.accessCodes.get('TWIN-1111'),
-      'SEC-03: a rejected creation must not register an access code'
-    ).toBeUndefined();
+  it.skip('deferred (authenticated phase): duplicate custom access codes must not hijack the code mapping (define the conflict contract first)', async () => {
+    // Once authenticated creation exists: two organizers requesting the same
+    // custom access code must get conflict handling or documented precedence,
+    // and lookup-by-code must never be redirected by an unauthorized party.
+    // Unauthenticated attempts are covered by SEC-03.7.
   });
 
   it('documents current behaviour: openingMode is ignored by the API (events are always created live)', async () => {
