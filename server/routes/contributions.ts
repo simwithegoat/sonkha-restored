@@ -67,10 +67,18 @@ export function getGuestActiveCount(guestSessionId: string, eventId: string): nu
     ).length;
 }
 
+// SEC-01 helper: guest identity comes only from a cryptographically issued
+// token (Authorization: Bearer header or the sonkha_guest_token cookie).
+function extractGuestToken(req: Request): string | undefined {
+  const authHeader = req.headers.authorization;
+  const bearer = authHeader?.startsWith('Bearer ') ? authHeader.slice(7) : undefined;
+  const cookieToken = (req.cookies as Record<string, string> | undefined)?.sonkha_guest_token;
+  return bearer || cookieToken;
+}
+
 // GET /api/contributions - list accepted contributions for live album
 contributionsRouter.get('/', (req: Request, res: Response) => {
   const eventId = req.query.eventId as string;
-  const guestSessionId = req.query.guestSessionId as string;
 
   if (!eventId) {
     return res.status(400).json({ error: 'eventId is required' });
@@ -80,6 +88,19 @@ contributionsRouter.get('/', (req: Request, res: Response) => {
   if (!event) {
     const resolvedId = inMemoryStore.accessCodes.get(eventId.toUpperCase());
     if (resolvedId) event = inMemoryStore.events.get(resolvedId);
+  }
+
+  // SEC-01: the viewer's guest identity is derived exclusively from a
+  // validated token with event binding. The legacy ?guestSessionId= query
+  // parameter is client-claimed and is IGNORED for identity purposes.
+  let guestSessionId: string | undefined;
+  const listToken = extractGuestToken(req);
+  if (listToken) {
+    const listSession = validateGuestSession(listToken, event?.id ?? eventId);
+    if (!listSession) {
+      return res.status(401).json({ error: 'Invalid or expired guest session token.' });
+    }
+    guestSessionId = listSession.id;
   }
 
   // Filter contributions
@@ -140,14 +161,12 @@ contributionsRouter.get('/', (req: Request, res: Response) => {
 // POST /api/contributions/upload-intent
 // Atomically checks capacity and reserves slot (pending upload)
 contributionsRouter.post('/upload-intent', (req: Request, res: Response) => {
+  // SEC-01: organizerRole, contributorRole, userId and guestSessionId are
+  // deliberately NOT read from the request body. Roles and identity are
+  // derived exclusively from a cryptographically validated guest token.
   const {
     eventId,
     token,
-    guestSessionId: reqGuestSessionId,
-    organizerRole,
-    contributorRole: reqRole,
-    contributorName: reqContributorName,
-    userId: reqUserId,
     idempotencyKey,
     fileName,
     mimeType,
@@ -215,37 +234,25 @@ contributionsRouter.post('/upload-intent', (req: Request, res: Response) => {
     });
   }
 
-  // Validate session & establish authoritative role
+  // SEC-01: identity and role are derived EXCLUSIVELY from a cryptographically
+  // validated guest token with mandatory event binding. Client-supplied
+  // organizerRole/contributorRole/userId/guestSessionId are ignored entirely --
+  // they can never grant identity or privileges. Anonymous uploads are
+  // rejected (missing or invalid credentials -> 401). Organizer/manager
+  // uploads will require organizer authentication (Phase B).
   let role: ContributorRole = 'guest';
   let contributorName = 'Guest';
   let guestSessionId: string | undefined;
   let userId: string | undefined;
 
-  const isHostOrManager =
-    reqRole === 'owner' || reqRole === 'manager' || organizerRole === 'owner' || organizerRole === 'manager';
-
-  if (isHostOrManager) {
-    role = (reqRole === 'manager' || organizerRole === 'manager') ? 'manager' : 'owner';
-    contributorName = reqContributorName?.trim() || (role === 'owner' ? 'Host' : 'Manager');
-    userId = reqUserId || (role === 'owner' ? event.ownerId : 'usr-manager');
-    // Crucial: Host and Manager contributions must NEVER be linked to a guest session
-    guestSessionId = undefined;
-  } else if (token) {
-    const session = validateGuestSession(token, eventId);
-    if (session) {
-      guestSessionId = session.id;
-      contributorName = session.displayName;
-      role = 'guest';
-    } else {
-      guestSessionId = reqGuestSessionId;
-      contributorName = reqContributorName?.trim() || 'Guest';
-      role = 'guest';
-    }
-  } else {
-    role = 'guest';
-    guestSessionId = reqGuestSessionId;
-    contributorName = reqContributorName?.trim() || 'Guest';
+  const effectiveToken = token || extractGuestToken(req);
+  const session = effectiveToken ? validateGuestSession(effectiveToken, event.id) : null;
+  if (!session) {
+    return res.status(401).json({ error: 'A valid guest session is required to upload.' });
   }
+  guestSessionId = session.id;
+  contributorName = session.displayName;
+  role = 'guest';
 
   // Idempotency check: if this key was already registered for this event
   const existing = Array.from(inMemoryStore.contributions.values())
@@ -394,28 +401,26 @@ contributionsRouter.post('/:id/remove', (req: Request, res: Response) => {
     return res.status(404).json({ error: 'Contribution not found' });
   }
 
-  const { token, organizerRole } = req.body;
+  const { token } = req.body;
   const event = inMemoryStore.events.get(contribution.eventId);
 
-  let isAuthorized = false;
-  let actorRole = 'guest';
+  // SEC-01: body-supplied organizerRole can never authorize deletion --
+  // organizer moderation will require organizer authentication (Phase B).
+  // Identity is derived exclusively from a validated guest token with event
+  // binding, and a guest may only remove their OWN contribution regardless of
+  // any identifiers supplied in the request body. Missing/invalid credentials
+  // -> 401; valid identity without permission -> 403.
+  const effectiveToken = token || extractGuestToken(req);
+  const session = effectiveToken ? validateGuestSession(effectiveToken, contribution.eventId) : null;
 
-  // Check if owner or manager
-  if (organizerRole === 'owner' || organizerRole === 'manager') {
-    isAuthorized = true;
-    actorRole = organizerRole;
-  } else if (token) {
-    // Check if original author
-    const session = validateGuestSession(token, contribution.eventId);
-    if (session && session.id === contribution.guestSessionId) {
-      isAuthorized = true;
-      actorRole = 'guest';
-    }
+  if (!session) {
+    return res.status(401).json({ error: 'Authentication required.' });
   }
-
-  if (!isAuthorized) {
+  if (session.id !== contribution.guestSessionId) {
     return res.status(403).json({ error: 'You are not authorized to remove this photo.' });
   }
+
+  const actorRole: ContributorRole = 'guest';
 
   // Prevent deleting photos actively uploading
   if (contribution.state === 'pending_upload' && actorRole !== 'guest') {
