@@ -289,11 +289,11 @@ export const api = {
     return res.json();
   },
 
-  async confirmUpload(contributionId: string, fileDataUrl: string, width?: number, height?: number) {
+  async confirmUpload(contributionId: string, fileDataUrl: string, width?: number, height?: number, token?: string) {
     const res = await fetch(`/api/contributions/${contributionId}/confirm`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ fileDataUrl, width, height }),
+      body: JSON.stringify({ fileDataUrl, width, height, token }),
     });
     if (!res.ok) {
       const err = await res.json().catch(() => ({}));

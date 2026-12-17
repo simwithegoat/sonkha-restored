@@ -431,12 +431,15 @@ class QueueService {
         throw new Error(intent?.error || 'Server did not grant upload intent');
       }
 
-      // Step 2: Confirm upload with real image bytes
+      // Step 2: Confirm upload with real image bytes (Phase A.1: confirmation
+      // now requires the owning guest's token — same body-token transport the
+      // queue already uses for upload-intent and remove).
       const confirmation = await api.confirmUpload(
         intent.contributionId,
         item.dataUrl,
         item.width,
-        item.height
+        item.height,
+        item.guestToken
       );
 
       if (confirmation?.success) {
