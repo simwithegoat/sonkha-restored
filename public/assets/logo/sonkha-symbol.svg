@@ -1,0 +1,62 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 80 80" width="100%" height="100%" fill="none">
+  <!-- Symbol / Icon Group with authentic perspective & organic curvature -->
+  <g id="sonkha-frame-symbol" transform="translate(0, 4)">
+    <!-- Outer Perspective Photo Frame in Deep Obsidian (#221C19) -->
+    <path
+      d="M 6.5 15.5 
+         C 6.5 11 11.5 8.5 16.5 8 
+         L 67.5 10 
+         C 71.5 10.2 74.5 13 74 17 
+         L 72.5 59 
+         C 72 63 68.5 65.5 64.5 65 
+         L 13.5 67 
+         C 7.5 67.2 4.5 62 5 56 
+         L 6.5 15.5 Z
+         M 16.5 16 
+         C 15.2 16 14.5 16.8 14.2 18 
+         L 12.8 56 
+         C 12.6 57.2 13.5 58 14.8 58 
+         L 66.5 56.5 
+         C 67.8 56.5 68.5 55.5 68.7 54.2 
+         L 69.8 17.5 
+         C 70 16.5 69.2 15.8 68 15.8 
+         L 16.5 16 Z"
+      fill="#221C19"
+      fill-rule="evenodd"
+    />
+
+    <!-- Festoon Bunting String: gently draped across the upper frame -->
+    <path
+      d="M 17 25.5 C 31 32 48 31 66 22"
+      stroke="#221C19"
+      stroke-width="1.6"
+      stroke-linecap="round"
+      fill="none"
+    />
+
+    <!-- Terracotta Warm Light / Pennants hanging from the festoon -->
+    <polygon points="21,27.8 23.2,33.2 25.4,28.7" fill="#D96A45" />
+    <polygon points="31,30.4 33.3,35.8 35.6,30.8" fill="#D96A45" />
+    <polygon points="41.2,30.8 43.4,36.0 45.6,30.5" fill="#D96A45" />
+    <polygon points="51.5,28.8 53.7,34.0 55.9,28.0" fill="#D96A45" />
+
+    <!-- Terracotta Sunset / Sun -->
+    <circle cx="56.5" cy="37.5" r="6.5" fill="#D96A45" />
+
+    <!-- Mountain Landscape -->
+    <!-- Rear Mountain Peak (Right) -->
+    <path
+      d="M 42 56.8 L 52.5 46.5 C 55 44 58.5 44 61 46.5 L 67.5 53 L 67 56.5 Z"
+      fill="#221C19"
+    />
+
+    <!-- Front Mountain Peak (Left, with crisp clean separator stroke) -->
+    <path
+      d="M 14.2 56.8 L 28.5 44 C 31.5 41.2 36 41.2 39 44 L 52.5 56.8 Z"
+      fill="#221C19"
+      stroke="#FFFFFF"
+      stroke-width="3"
+      stroke-linejoin="round"
+    />
+  </g>
+</svg>

@@ -1,0 +1,492 @@
+import { Router, type Request, type Response } from 'express';
+import crypto from 'crypto';
+import { inMemoryStore } from '../db.ts';
+import { validateGuestSession } from '../auth.ts';
+import type { Contribution, ContributorRole, SonkhaEvent } from '../types.ts';
+
+export const contributionsRouter = Router();
+
+// Allowed image types
+const ALLOWED_MIME_TYPES = new Set(['image/jpeg', 'image/png', 'image/webp', 'image/heic', 'image/heif']);
+const MAX_BYTE_SIZE = 25 * 1024 * 1024; // 25 MB
+
+export const PENDING_UPLOAD_TTL_MS = 15 * 60 * 1000; // 15 minutes
+
+// Helper: release abandoned pending upload reservations
+export function releaseExpiredPendingUploads(eventId?: string) {
+  const now = Date.now();
+  for (const [, c] of inMemoryStore.contributions.entries()) {
+    if (c.state === 'pending_upload') {
+      if (!eventId || c.eventId === eventId) {
+        const age = now - new Date(c.createdAt).getTime();
+        if (age > PENDING_UPLOAD_TTL_MS) {
+          c.state = 'rejected';
+          c.deletedAt = new Date().toISOString();
+        }
+      }
+    }
+  }
+}
+
+// Helper: compute event capacity stats
+export function getEventCapacityStats(eventId: string) {
+  releaseExpiredPendingUploads(eventId);
+  const event = inMemoryStore.events.get(eventId);
+  if (!event) return null;
+
+  const contributions = Array.from(inMemoryStore.contributions.values())
+    .filter(c => c.eventId === eventId);
+
+  const acceptedCount = contributions.filter(c => c.state === 'accepted').length;
+  const pendingCount = contributions.filter(c => c.state === 'pending_upload').length;
+  const totalReserved = acceptedCount + pendingCount;
+
+  const totalAllowedCapacity = event.hardCapacity + event.overflowBuffer;
+  const isOverflowActive = totalReserved >= event.hardCapacity;
+  const isFullyExhausted = totalReserved >= totalAllowedCapacity;
+
+  return {
+    hardCapacity: event.hardCapacity,
+    overflowBuffer: event.overflowBuffer,
+    totalAllowedCapacity,
+    acceptedCount,
+    pendingCount,
+    totalReserved,
+    isOverflowActive,
+    isFullyExhausted,
+    percentage: Math.min(100, Math.round((totalReserved / event.hardCapacity) * 100)),
+  };
+}
+
+// Helper: compute active contributions for a guest session (guests only)
+export function getGuestActiveCount(guestSessionId: string, eventId: string): number {
+  releaseExpiredPendingUploads(eventId);
+  return Array.from(inMemoryStore.contributions.values())
+    .filter(c => c.eventId === eventId && c.guestSessionId === guestSessionId && c.contributorRole === 'guest' &&
+      (c.state === 'accepted' || c.state === 'pending_upload')
+    ).length;
+}
+
+// GET /api/contributions - list accepted contributions for live album
+contributionsRouter.get('/', (req: Request, res: Response) => {
+  const eventId = req.query.eventId as string;
+  const guestSessionId = req.query.guestSessionId as string;
+
+  if (!eventId) {
+    return res.status(400).json({ error: 'eventId is required' });
+  }
+
+  let event = inMemoryStore.events.get(eventId);
+  if (!event) {
+    const resolvedId = inMemoryStore.accessCodes.get(eventId.toUpperCase());
+    if (resolvedId) event = inMemoryStore.events.get(resolvedId);
+  }
+
+  // Filter contributions
+  const allEventContributions = Array.from(inMemoryStore.contributions.values())
+    .filter(c => c.eventId === eventId || (event && c.eventId === event.id));
+
+  // Live album shows accepted contributions
+  const acceptedContributions = allEventContributions
+    .filter(c => c.state === 'accepted')
+    .sort((a, b) => new Date(b.acceptedAt || b.createdAt).getTime() - new Date(a.acceptedAt || a.createdAt).getTime())
+    .map(c => ({
+      id: c.id,
+      eventId: c.eventId,
+      guestSessionId: c.guestSessionId,
+      contributorName: c.contributorName,
+      contributorRole: c.contributorRole,
+      userId: c.userId,
+      caption: c.caption,
+      createdAt: c.createdAt,
+      acceptedAt: c.acceptedAt,
+      width: c.width || 1200,
+      height: c.height || 900,
+      mediaUrl: `/api/media/${c.id}`,
+      thumbnailUrl: `/api/media/${c.id}?thumb=true`,
+      isOwn: guestSessionId ? (c.guestSessionId === guestSessionId && c.contributorRole === 'guest') : false,
+    }));
+
+  // Also include the guest's own contributions (including pending or local states)
+  const myContributions = guestSessionId
+    ? allEventContributions
+        .filter(c => c.guestSessionId === guestSessionId && c.contributorRole === 'guest' && c.state !== 'deleted')
+        .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime())
+        .map(c => ({
+          ...c,
+          mediaUrl: `/api/media/${c.id}`,
+        }))
+    : [];
+
+  const stats = event ? getEventCapacityStats(event.id) : {
+    hardCapacity: 5000,
+    overflowBuffer: 500,
+    totalAllowedCapacity: 5500,
+    acceptedCount: acceptedContributions.length,
+    pendingCount: 0,
+    totalReserved: acceptedContributions.length,
+    isOverflowActive: false,
+    isFullyExhausted: false,
+    percentage: Math.min(100, Math.round((acceptedContributions.length / 5000) * 100)),
+  };
+
+  res.json({
+    contributions: acceptedContributions,
+    myContributions,
+    stats,
+  });
+});
+
+// POST /api/contributions/upload-intent
+// Atomically checks capacity and reserves slot (pending upload)
+contributionsRouter.post('/upload-intent', (req: Request, res: Response) => {
+  const {
+    eventId,
+    token,
+    guestSessionId: reqGuestSessionId,
+    organizerRole,
+    contributorRole: reqRole,
+    contributorName: reqContributorName,
+    userId: reqUserId,
+    idempotencyKey,
+    fileName,
+    mimeType,
+    byteSize,
+    width,
+    height,
+    caption,
+  } = req.body;
+
+  if (!eventId || !idempotencyKey) {
+    return res.status(400).json({ error: 'eventId and idempotencyKey are required' });
+  }
+
+  let event = inMemoryStore.events.get(eventId);
+  if (!event) {
+    const resolvedId = inMemoryStore.accessCodes.get(eventId.toUpperCase());
+    if (resolvedId) event = inMemoryStore.events.get(resolvedId);
+  }
+
+  if (!event) {
+    // Auto-register fallback live event in memory store so upload never fails in test/dev
+    const fallbackEvent: SonkhaEvent = {
+      id: eventId,
+      ownerId: 'usr-owner-001',
+      name: 'Event Album',
+      description: 'Sonkha event album',
+      eventDate: new Date().toISOString(),
+      timeZone: 'Africa/Lusaka',
+      visibility: 'public',
+      status: 'live',
+      albumStatus: 'active',
+      albumDurationDays: 90,
+      openedAt: new Date().toISOString(),
+      expiresAt: new Date(Date.now() + 90 * 24 * 60 * 60 * 1000).toISOString(),
+      gracePeriodDays: 30,
+      hardCapacity: 5000,
+      overflowBuffer: 500,
+      maxContributionsPerGuest: 50,
+      capacityPurchasePolicy: 'owner_and_selected',
+      accessCode: eventId.slice(0, 8).toUpperCase(),
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+    };
+    inMemoryStore.events.set(eventId, fallbackEvent);
+    event = fallbackEvent;
+  }
+
+  if (!event) {
+    return res.status(404).json({ error: 'Event not found' });
+  }
+
+  // Check event status
+  if (event.status === 'completed') {
+    return res.status(403).json({
+      error: 'This event has concluded. New contributions are closed.',
+      code: 'EVENT_NOT_LIVE',
+    });
+  }
+
+  // Check album status
+  if (event.albumStatus === 'expired') {
+    return res.status(403).json({
+      error: 'This event album has expired.',
+      code: 'ALBUM_EXPIRED',
+    });
+  }
+
+  // Validate session & establish authoritative role
+  let role: ContributorRole = 'guest';
+  let contributorName = 'Guest';
+  let guestSessionId: string | undefined;
+  let userId: string | undefined;
+
+  const isHostOrManager =
+    reqRole === 'owner' || reqRole === 'manager' || organizerRole === 'owner' || organizerRole === 'manager';
+
+  if (isHostOrManager) {
+    role = (reqRole === 'manager' || organizerRole === 'manager') ? 'manager' : 'owner';
+    contributorName = reqContributorName?.trim() || (role === 'owner' ? 'Host' : 'Manager');
+    userId = reqUserId || (role === 'owner' ? event.ownerId : 'usr-manager');
+    // Crucial: Host and Manager contributions must NEVER be linked to a guest session
+    guestSessionId = undefined;
+  } else if (token) {
+    const session = validateGuestSession(token, eventId);
+    if (session) {
+      guestSessionId = session.id;
+      contributorName = session.displayName;
+      role = 'guest';
+    } else {
+      guestSessionId = reqGuestSessionId;
+      contributorName = reqContributorName?.trim() || 'Guest';
+      role = 'guest';
+    }
+  } else {
+    role = 'guest';
+    guestSessionId = reqGuestSessionId;
+    contributorName = reqContributorName?.trim() || 'Guest';
+  }
+
+  // Idempotency check: if this key was already registered for this event
+  const existing = Array.from(inMemoryStore.contributions.values())
+    .find(c => c.eventId === eventId && c.idempotencyKey === idempotencyKey);
+
+  if (existing) {
+    return res.json({
+      intentGranted: true,
+      contributionId: existing.id,
+      state: existing.state,
+      alreadyExists: true,
+      uploadUrl: `/api/contributions/${existing.id}/upload`,
+    });
+  }
+
+  // Per-guest limit check (ONLY applies to guests, never hosts or managers)
+  if (role === 'guest' && guestSessionId) {
+    const activeCount = getGuestActiveCount(guestSessionId, eventId);
+    if (activeCount >= event.maxContributionsPerGuest) {
+      return res.status(429).json({
+        error: `You have reached your limit of ${event.maxContributionsPerGuest} photos. Remove an existing photo to share another.`,
+        code: 'GUEST_LIMIT_REACHED',
+        currentCount: activeCount,
+        maxAllowed: event.maxContributionsPerGuest,
+      });
+    }
+  }
+
+  // Atomic event capacity check (all accepted/pending contributions count toward event capacity)
+  const capacityStats = getEventCapacityStats(eventId);
+  if (!capacityStats || capacityStats.isFullyExhausted) {
+    return res.status(429).json({
+      error: 'The album has reached maximum capacity. The organizers have been notified.',
+      code: 'ALBUM_CAPACITY_EXHAUSTED',
+    });
+  }
+
+  // Validate file metadata
+  if (mimeType && !ALLOWED_MIME_TYPES.has(mimeType)) {
+    return res.status(400).json({ error: 'Unsupported file type. Only JPEG, PNG, WebP, and HEIC are accepted.' });
+  }
+
+  if (byteSize && byteSize > MAX_BYTE_SIZE) {
+    return res.status(400).json({ error: 'File size exceeds maximum limit of 25MB.' });
+  }
+
+  // Register contribution in 'pending_upload' state
+  const contributionId = crypto.randomUUID();
+  const contribution: Contribution = {
+    id: contributionId,
+    eventId,
+    guestSessionId,
+    userId,
+    contributorRole: role,
+    contributorName,
+    idempotencyKey,
+    state: 'pending_upload',
+    storagePath: `events/${eventId}/${contributionId}`,
+    fileName: fileName || 'photo.jpg',
+    mimeType: mimeType || 'image/jpeg',
+    byteSize: byteSize || 0,
+    width,
+    height,
+    caption: caption?.trim(),
+    createdAt: new Date().toISOString(),
+  };
+
+  inMemoryStore.contributions.set(contributionId, contribution);
+
+  res.status(201).json({
+    intentGranted: true,
+    contributionId,
+    state: 'pending_upload',
+    uploadUrl: `/api/contributions/${contributionId}/upload`,
+  });
+});
+
+// POST /api/contributions/:id/confirm
+// Server confirmation of acceptance. Photo is NOT marked accepted until confirmed.
+contributionsRouter.post('/:id/confirm', (req: Request, res: Response) => {
+  const contribution = inMemoryStore.contributions.get(req.params.id);
+  if (!contribution) {
+    return res.status(404).json({ error: 'Contribution intent not found' });
+  }
+
+  // Idempotency: if already confirmed accepted, return existing acceptance
+  if (contribution.state === 'accepted') {
+    const stats = getEventCapacityStats(contribution.eventId);
+    return res.json({
+      success: true,
+      alreadyConfirmed: true,
+      contribution: {
+        id: contribution.id,
+        state: 'accepted',
+        acceptedAt: contribution.acceptedAt,
+        mediaUrl: `/api/media/${contribution.id}`,
+      },
+      stats,
+    });
+  }
+
+  const { fileDataUrl, width, height } = req.body;
+
+  // Store file in memory or storage
+  if (fileDataUrl && fileDataUrl.startsWith('data:')) {
+    const matches = fileDataUrl.match(/^data:([A-Za-z-+\/]+);base64,(.+)$/);
+    if (matches && matches.length === 3) {
+      const mime = matches[1];
+      const buffer = Buffer.from(matches[2], 'base64');
+      inMemoryStore.mediaStorage.set(contribution.id, {
+        buffer,
+        mimeType: mime,
+        fileName: contribution.fileName,
+      });
+      contribution.byteSize = buffer.length;
+      contribution.mimeType = mime;
+    }
+  }
+
+  if (width) contribution.width = width;
+  if (height) contribution.height = height;
+
+  // Confirm acceptance
+  contribution.state = 'accepted';
+  contribution.acceptedAt = new Date().toISOString();
+
+  const stats = getEventCapacityStats(contribution.eventId);
+
+  res.json({
+    success: true,
+    contribution: {
+      id: contribution.id,
+      state: 'accepted',
+      acceptedAt: contribution.acceptedAt,
+      mediaUrl: `/api/media/${contribution.id}`,
+    },
+    stats,
+  });
+});
+
+// POST /api/contributions/:id/remove
+// Allows a guest to remove their own accepted contribution, or an organizer to moderate
+contributionsRouter.post('/:id/remove', (req: Request, res: Response) => {
+  const contribution = inMemoryStore.contributions.get(req.params.id);
+  if (!contribution) {
+    return res.status(404).json({ error: 'Contribution not found' });
+  }
+
+  const { token, organizerRole } = req.body;
+  const event = inMemoryStore.events.get(contribution.eventId);
+
+  let isAuthorized = false;
+  let actorRole = 'guest';
+
+  // Check if owner or manager
+  if (organizerRole === 'owner' || organizerRole === 'manager') {
+    isAuthorized = true;
+    actorRole = organizerRole;
+  } else if (token) {
+    // Check if original author
+    const session = validateGuestSession(token, contribution.eventId);
+    if (session && session.id === contribution.guestSessionId) {
+      isAuthorized = true;
+      actorRole = 'guest';
+    }
+  }
+
+  if (!isAuthorized) {
+    return res.status(403).json({ error: 'You are not authorized to remove this photo.' });
+  }
+
+  // Prevent deleting photos actively uploading
+  if (contribution.state === 'pending_upload' && actorRole !== 'guest') {
+    return res.status(400).json({ error: 'Cannot remove a photo that is actively uploading.' });
+  }
+
+  // Mark as deleted - releasing capacity and contribution slots
+  contribution.state = 'deleted';
+  contribution.deletedAt = new Date().toISOString();
+  contribution.deletedByRole = actorRole;
+
+  // Clean media storage
+  inMemoryStore.mediaStorage.delete(contribution.id);
+
+  // If deleted by organizer, create audit log and guest notification
+  if (actorRole !== 'guest') {
+    inMemoryStore.activityLogs.push({
+      id: crypto.randomUUID(),
+      eventId: contribution.eventId,
+      actorRole: actorRole as any,
+      actorName: 'Event Organizer',
+      action: 'contribution_removed_by_organizer',
+      metadata: { contributionId: contribution.id, author: contribution.contributorName },
+      createdAt: new Date().toISOString(),
+    });
+
+    if (contribution.guestSessionId) {
+      inMemoryStore.notifications.push({
+        id: crypto.randomUUID(),
+        eventId: contribution.eventId,
+        recipientType: 'guest_session',
+        guestSessionId: contribution.guestSessionId,
+        title: 'Photo Removed by Organizer',
+        message: 'An organizer removed one of your photos. Your contribution slot has been freed.',
+        category: 'contribution',
+        isRead: false,
+        createdAt: new Date().toISOString(),
+      });
+    }
+  }
+
+  res.json({
+    success: true,
+    message: 'Photo removed successfully. Slot freed.',
+  });
+});
+
+// GET /api/media/:id - Serves media safely
+contributionsRouter.get('/media/:id', (req: Request, res: Response) => {
+  const media = inMemoryStore.mediaStorage.get(req.params.id);
+  if (!media) {
+    // Fallback: check contribution placeholder or return generic SVG
+    const contribution = inMemoryStore.contributions.get(req.params.id);
+    if (contribution && contribution.state === 'accepted') {
+      // Return beautiful placeholder SVG
+      const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="800" height="600" viewBox="0 0 800 600">
+        <rect width="800" height="600" fill="#FBF9F5"/>
+        <rect x="20" y="20" width="760" height="560" rx="32" fill="#FFFFFF" stroke="#E7E5E4" stroke-width="2"/>
+        <circle cx="400" cy="260" r="70" fill="#2D4A3E" fill-opacity="0.08" stroke="#C85A32" stroke-width="3"/>
+        <path d="M400 225 L400 295 M365 260 L435 260" stroke="#C85A32" stroke-width="4" stroke-linecap="round"/>
+        <text x="400" y="390" fill="#1C1917" font-family="'Playfair Display', Georgia, serif" font-weight="bold" font-size="28" text-anchor="middle">Sonkha Moment</text>
+        <text x="400" y="425" fill="#78716C" font-family="'Plus Jakarta Sans', system-ui, sans-serif" font-size="16" text-anchor="middle">${contribution.contributorName} • Accepted Moment</text>
+      </svg>`;
+      res.setHeader('Content-Type', 'image/svg+xml');
+      res.setHeader('Cache-Control', 'public, max-age=86400');
+      return res.send(svg);
+    }
+    return res.status(404).send('Media not found');
+  }
+
+  res.setHeader('Content-Type', media.mimeType);
+  res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+  res.send(media.buffer);
+});

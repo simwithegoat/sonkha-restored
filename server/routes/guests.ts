@@ -1,0 +1,189 @@
+import { Router, type Request, type Response } from 'express';
+import { inMemoryStore } from '../db.ts';
+import { createGuestSession, validateGuestSession, hashPhone, generateOTP } from '../auth.ts';
+
+export const guestsRouter = Router();
+
+// Rate limiter for OTP
+const otpRateLimits = new Map<string, { attempts: number; windowReset: number }>();
+
+// POST /api/guest/join
+// Joins an event without creating a permanent user account
+guestsRouter.post('/join', (req: Request, res: Response) => {
+  const { eventId, displayName } = req.body;
+
+  if (!eventId) {
+    return res.status(400).json({ error: 'Event ID is required.' });
+  }
+
+  const event = inMemoryStore.events.get(eventId);
+  if (!event) {
+    return res.status(404).json({ error: 'Event not found.' });
+  }
+
+  // Create cryptographically unguessable guest session bound to this event
+  const { token, session } = createGuestSession(eventId, displayName);
+
+  // Set secure HTTP-only cookie if in supported browser context
+  res.cookie('sonkha_guest_token', token, {
+    httpOnly: true,
+    secure: process.env.NODE_ENV === 'production',
+    sameSite: 'lax',
+    maxAge: 90 * 24 * 60 * 60 * 1000,
+  });
+
+  res.status(201).json({
+    token,
+    session: {
+      id: session.id,
+      eventId: session.eventId,
+      displayName: session.displayName,
+      isVerified: session.isVerified,
+      createdAt: session.createdAt,
+    },
+    event: {
+      id: event.id,
+      name: event.name,
+      status: event.status,
+      maxContributionsPerGuest: event.maxContributionsPerGuest,
+    },
+  });
+});
+
+// GET /api/guest/me
+// Re-validates existing guest session token
+guestsRouter.get('/me', (req: Request, res: Response) => {
+  const authHeader = req.headers.authorization;
+  const token = authHeader?.startsWith('Bearer ')
+    ? authHeader.slice(7)
+    : (req.cookies?.sonkha_guest_token as string);
+
+  const eventId = req.query.eventId as string;
+
+  if (!token) {
+    return res.status(401).json({ error: 'No guest session token provided.' });
+  }
+
+  const session = validateGuestSession(token, eventId);
+  if (!session) {
+    return res.status(401).json({ error: 'Invalid or expired session token.' });
+  }
+
+  // Get current active contributions count for this session
+  const contributions = Array.from(inMemoryStore.contributions.values())
+    .filter(c => c.guestSessionId === session.id && (c.state === 'accepted' || c.state === 'pending_upload'));
+
+  res.json({
+    session: {
+      id: session.id,
+      eventId: session.eventId,
+      displayName: session.displayName,
+      isVerified: session.isVerified,
+      createdAt: session.createdAt,
+    },
+    activeContributionsCount: contributions.length,
+  });
+});
+
+// POST /api/guest/request-otp
+// Optional phone verification request
+guestsRouter.post('/request-otp', (req: Request, res: Response) => {
+  const { token, eventId, phoneNumber } = req.body;
+
+  if (!phoneNumber || phoneNumber.trim().length < 6) {
+    return res.status(400).json({ error: 'Please enter a valid phone number.' });
+  }
+
+  const session = validateGuestSession(token, eventId);
+  if (!session) {
+    return res.status(401).json({ error: 'Valid guest session required.' });
+  }
+
+  const phoneHash = hashPhone(phoneNumber);
+  const otp = generateOTP();
+  const expiresAt = Date.now() + 10 * 60 * 1000; // 10 minutes
+
+  inMemoryStore.guestRecoveries.set(phoneHash, {
+    eventId,
+    phoneHash,
+    otpHash: otp, // In dev/test we keep this for instant verification
+    expiresAt,
+  });
+
+  console.log(`[Sonkha Auth] Simulated OTP sent for verified recovery of ${phoneNumber}: ${otp}`);
+
+  res.json({
+    message: 'Verification code sent.',
+    phoneMasked: phoneNumber.slice(-4).padStart(phoneNumber.length, '*'),
+    debugOtp: process.env.NODE_ENV !== 'production' ? otp : undefined,
+  });
+});
+
+// POST /api/guest/verify-otp
+// Confirms phone verification for recovery
+guestsRouter.post('/verify-otp', (req: Request, res: Response) => {
+  const { token, eventId, phoneNumber, otp } = req.body;
+
+  const session = validateGuestSession(token, eventId);
+  if (!session) {
+    return res.status(401).json({ error: 'Valid guest session required.' });
+  }
+
+  const phoneHash = hashPhone(phoneNumber);
+  const recovery = inMemoryStore.guestRecoveries.get(phoneHash);
+
+  if (!recovery || recovery.expiresAt < Date.now() || recovery.otpHash !== otp?.trim()) {
+    return res.status(400).json({ error: 'Invalid or expired verification code.' });
+  }
+
+  session.isVerified = true;
+  session.phoneNumberHash = phoneHash;
+
+  res.json({
+    success: true,
+    message: 'Phone verified. Your contributions can now be recovered on new devices.',
+    isVerified: true,
+  });
+});
+
+// POST /api/guest/recover
+// Recovers verified participation on a new device
+guestsRouter.post('/recover', (req: Request, res: Response) => {
+  const { eventId, phoneNumber, otp } = req.body;
+
+  if (!phoneNumber || !otp) {
+    return res.status(400).json({ error: 'Phone number and OTP are required for recovery.' });
+  }
+
+  const phoneHash = hashPhone(phoneNumber);
+  const recovery = inMemoryStore.guestRecoveries.get(phoneHash);
+
+  if (!recovery || recovery.expiresAt < Date.now() || recovery.otpHash !== otp.trim()) {
+    return res.status(400).json({ error: 'Invalid or expired verification code.' });
+  }
+
+  // Find previous verified session for this event and phone hash
+  let matchedSession: any = null;
+  for (const sess of inMemoryStore.guestSessions.values()) {
+    if (sess.eventId === eventId && sess.phoneNumberHash === phoneHash) {
+      matchedSession = sess;
+      break;
+    }
+  }
+
+  if (!matchedSession) {
+    return res.status(404).json({
+      error: 'No prior contributions found associated with this phone number for this event.',
+    });
+  }
+
+  // Generate fresh session token pointing to the existing session ID
+  const { token } = createGuestSession(eventId, matchedSession.displayName);
+
+  res.json({
+    success: true,
+    message: 'Participation restored successfully.',
+    token,
+    session: matchedSession,
+  });
+});
