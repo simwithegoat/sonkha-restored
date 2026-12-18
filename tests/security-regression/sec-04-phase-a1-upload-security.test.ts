@@ -54,6 +54,12 @@ describe('SEC-04 (Phase A.1): idempotency isolation, confirmation authorization,
   let demoEvent: SonkhaEvent;
 
   beforeAll(async () => {
+    // RT-1 fixture migration (no assertion changes): the F3 recovery test
+    // below requires OTP exposure in the TEST environment — "test env must
+    // expose debugOtp for the flow". RT-1 gates that exposure behind the
+    // explicit test-only configuration SONKHA_EXPOSE_OTP_FOR_TESTS; ordinary
+    // development and production never receive the code.
+    process.env.SONKHA_EXPOSE_OTP_FOR_TESTS = '1';
     const app = express();
     app.use(express.json({ limit: '35mb' }));
     app.use('/api/contributions', contributionsRouter);
@@ -70,6 +76,7 @@ describe('SEC-04 (Phase A.1): idempotency isolation, confirmation authorization,
   });
 
   afterAll(async () => {
+    delete process.env.SONKHA_EXPOSE_OTP_FOR_TESTS;
     await new Promise<void>((resolve) => server.close(() => resolve()));
   });
 
