@@ -2,6 +2,7 @@ import { Router, type Request, type Response } from 'express';
 import crypto from 'crypto';
 import { inMemoryStore } from '../db.ts';
 import { createGuestSession, validateGuestSession, hashPhone, hashOtp, safeHashEqual } from '../auth.ts';
+import { getGuestActiveCount } from './contributions.ts'; // TA-3: identical active-contribution semantics
 
 export const guestsRouter = Router();
 
@@ -279,6 +280,7 @@ guestsRouter.post('/request-otp', (req: Request, res: Response) => {
     expiresAt,
     attempts: 0,
     uses: 0,
+    requestedSessionId: session.id,
   });
 
   res.json({
@@ -294,20 +296,37 @@ guestsRouter.post('/request-otp', (req: Request, res: Response) => {
 // Shared RT-1 OTP verification logic for verify-otp and recover: hashed,
 // constant-time comparison, failed-attempt lockout, and a per-code use cap so
 // one issued code can never mint unbounded sessions.
-function consumeOtp(phoneHash: string, presentedOtp: unknown): { ok: true } | { ok: false; status: number; error: string; code?: string } {
+//
+// Task 13 (TA-4): every consumption is BOUND to the event the code was issued
+// for, and (for verify-otp) to the requesting guest session. Binding failures
+// return the exact same non-oracle response as invalid/expired codes and count
+// toward the same failed-attempt lockout (five failed attempts — guesses or
+// mis-bound presentations — destroy the code).
+const OTP_INVALID_RESPONSE = { status: 400 as const, error: 'Invalid or expired verification code.' };
+
+function consumeOtp(
+  phoneHash: string,
+  presentedOtp: unknown,
+  binding: { eventId: string; sessionId?: string },
+): { ok: true } | { ok: false; status: number; error: string; code?: string } {
   const recovery = inMemoryStore.guestRecoveries.get(phoneHash);
   if (!recovery || recovery.expiresAt < Date.now()) {
     if (recovery) inMemoryStore.guestRecoveries.delete(phoneHash);
-    return { ok: false, status: 400, error: 'Invalid or expired verification code.' };
+    return { ok: false, ...OTP_INVALID_RESPONSE };
   }
+  // TA-4: event binding (verify-otp AND recover) and requesting-session
+  // binding (verify-otp only — recover is new-device by design).
+  const bindingOk =
+    recovery.eventId === binding.eventId &&
+    (binding.sessionId === undefined || recovery.requestedSessionId === binding.sessionId);
   const validShape = typeof presentedOtp === 'string' && /^\d{6}$/.test(presentedOtp.trim());
-  const matches = validShape && safeHashEqual(hashOtp((presentedOtp as string).trim()), recovery.otpHash);
+  const matches = bindingOk && validShape && safeHashEqual(hashOtp((presentedOtp as string).trim()), recovery.otpHash);
   if (!matches) {
     recovery.attempts += 1;
     if (recovery.attempts >= OTP_MAX_FAILED_ATTEMPTS) {
       inMemoryStore.guestRecoveries.delete(phoneHash); // brute-force lockout
     }
-    return { ok: false, status: 400, error: 'Invalid or expired verification code.' };
+    return { ok: false, ...OTP_INVALID_RESPONSE };
   }
   if (recovery.uses >= OTP_MAX_USES) {
     return { ok: false, status: 429, error: 'This verification code has been used too many times. Request a new one.', code: 'OTP_USE_LIMIT_REACHED' };
@@ -330,8 +349,24 @@ guestsRouter.post('/verify-otp', (req: Request, res: Response) => {
     return res.status(401).json({ error: 'Valid guest session required.' });
   }
 
+  // Task 13 (TA-3): immutable-while-active verified identity. A session may
+  // only CHANGE its verified phone identity while it holds zero active
+  // contributions (pending_upload + accepted, existing quota semantics —
+  // rejected/deleted never count). Same-phone re-verification is idempotent.
+  // Checked BEFORE OTP consumption so no code use is burned, and independent
+  // of the OTP so the response cannot act as an OTP oracle.
   const phoneHash = hashPhone(phoneNumber);
-  const result = consumeOtp(phoneHash, otp);
+  if (session.phoneNumberHash && session.phoneNumberHash !== phoneHash) {
+    const activeHere = getGuestActiveCount(session.id, session.eventId);
+    if (activeHere > 0) {
+      return res.status(409).json({
+        error: 'This session has active contributions and cannot change its verified phone identity.',
+        code: 'IDENTITY_BINDING_LOCKED',
+      });
+    }
+  }
+
+  const result = consumeOtp(phoneHash, otp, { eventId, sessionId: session.id });
   if (!result.ok) {
     return res.status(result.status).json({ error: result.error, ...(result.code ? { code: result.code } : {}) });
   }
@@ -361,7 +396,9 @@ guestsRouter.post('/recover', (req: Request, res: Response) => {
   }
 
   const phoneHash = hashPhone(phoneNumber);
-  const result = consumeOtp(phoneHash, otp);
+  // Task 13 (TA-4): recover validates the EVENT the code was issued for, but
+  // not the requesting session — recovery supports new-device continuity.
+  const result = consumeOtp(phoneHash, otp, { eventId });
   if (!result.ok) {
     return res.status(result.status).json({ error: result.error, ...(result.code ? { code: result.code } : {}) });
   }

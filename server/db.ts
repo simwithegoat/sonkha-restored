@@ -44,8 +44,10 @@ export interface StoreState {
   // Phase A.3 follow-up (RT-1): otpHash stores a salted DIGEST of the OTP
   // (never the plaintext); attempts counts failed verifications (brute-force
   // lockout) and uses counts successful verifications/recoveries (session-mint
-  // bound per issued code).
-  guestRecoveries: Map<string, { eventId: string; phoneHash: string; otpHash: string; expiresAt: number; attempts: number; uses: number }>;
+  // bound per issued code). Task 13 (TA-4): records are bound to the event
+  // AND the requesting guest session — verify-otp enforces both; recover
+  // enforces the event only (new-device continuity).
+  guestRecoveries: Map<string, { eventId: string; phoneHash: string; otpHash: string; expiresAt: number; attempts: number; uses: number; requestedSessionId: string }>;
   managers: Map<string, { id: string; eventId: string; email: string; name: string; permissions: ManagerPermissions }>;
   contributions: Map<string, Contribution>;
   mediaStorage: Map<string, { buffer: Buffer; mimeType: string; fileName: string }>;
