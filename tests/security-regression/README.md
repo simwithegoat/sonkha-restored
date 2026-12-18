@@ -40,7 +40,7 @@ above make up part of the passes). After SEC-01/02/03 remediation everything
 must be green and the two skipped placeholders must be implemented in the
 authenticated phase.
 
-## Current results — MEASURED (Phase A.3, 2026-12-18)
+## Current results — MEASURED (Phase A.3 follow-up RT-1/RT-3, 2026-12-18)
 
 The "Expected totals" paragraph above is **historical** (written at revision 2,
 before any remediation) and no longer matches the suite. Counts below were
@@ -50,15 +50,16 @@ numbers, not carried over from earlier reports:
 
 | Scope | Fail | Pass | Skip | Total | Command / exit |
 |---|---|---|---|---|---|
-| Focused `tests/security-regression/` | 7 | 73 | 0 | 80 | `npx vitest run tests/security-regression/` |
-| Full suite | 7 | 180 | 2 | 189 | `npm test` |
+| Focused `tests/security-regression/` | 7 | 84 | 0 | 91 | `npx vitest run tests/security-regression/` |
+| Full suite | 7 | 191 | 2 | 200 | `npm test` |
 | `npm run lint` / `npx tsc --noEmit` | — | — | — | — | exit 0 |
 | `npm run build` | — | — | — | — | exit 0 |
 
 Suite growth since revision 2 (all additive): `sec-01b-identity-gaps.test.ts`
 (9, Phase A), `sec-04-phase-a1-upload-security.test.ts` (18, Phase A.1),
 `sec-05-phase-a2-reservation-hardening.test.ts` (17, Phase A.2),
-`sec-06-phase-a3-remediation.test.ts` (17, Phase A.3), plus
+`sec-06-phase-a3-remediation.test.ts` (17, Phase A.3),
+`sec-07-rt1-rt3-remediation.test.ts` (11, Phase A.3 follow-up), plus
 `tests/upload-queue-error-classification.test.ts` (11, Phase A.3). The
 original 117-test body is unchanged apart from **fixture migrations
 prescribed by this package's own fixture note** (sec-02-upload-xss.test.ts:
