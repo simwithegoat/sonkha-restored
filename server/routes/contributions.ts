@@ -2,7 +2,7 @@ import { Router, type Request, type Response } from 'express';
 import crypto from 'crypto';
 import { inMemoryStore } from '../db.ts';
 import { validateGuestSession } from '../auth.ts';
-import type { Contribution, ContributorRole, SonkhaEvent } from '../types.ts';
+import type { Contribution, ContributorRole } from '../types.ts';
 
 export const contributionsRouter = Router();
 
@@ -93,6 +93,35 @@ function isValidDimension(value: unknown): value is number {
 function bodyTokenIsTyped(req: Request): boolean {
   const raw = (req.body ?? {}) as Record<string, unknown>;
   return raw.token === undefined || raw.token === null || typeof raw.token === 'string';
+}
+
+// Phase A.3 (Finding 1): static fallback SVG — NO user-controlled content is
+// interpolated. The previous templates inlined `contribution.contributorName`
+// (guest-controlled display name) into <text> markup on BOTH media endpoints,
+// a stored SVG/HTML injection vector (SEC-02.8 class). The placeholder is now
+// fully static; hostile display names can never reach the response body.
+const FALLBACK_SVG = `<svg xmlns="http://www.w3.org/2000/svg" width="800" height="600" viewBox="0 0 800 600">
+  <rect width="800" height="600" fill="#FBF9F5"/>
+  <rect x="20" y="20" width="760" height="560" rx="32" fill="#FFFFFF" stroke="#E7E5E4" stroke-width="2"/>
+  <circle cx="400" cy="260" r="70" fill="#2D4A3E" fill-opacity="0.08" stroke="#C85A32" stroke-width="3"/>
+  <path d="M400 225 L400 295 M365 260 L435 260" stroke="#C85A32" stroke-width="4" stroke-linecap="round"/>
+  <text x="400" y="390" fill="#1C1917" font-family="'Playfair Display', Georgia, serif" font-weight="bold" font-size="28" text-anchor="middle">Sonkha Moment</text>
+  <text x="400" y="425" fill="#78716C" font-family="'Plus Jakarta Sans', system-ui, sans-serif" font-size="16" text-anchor="middle">Accepted Moment</text>
+</svg>`;
+
+/**
+ * Shared placeholder responder for BOTH media-serving endpoints (this
+ * router's GET /media/:id and server.ts's GET /api/media/:id). Correct
+ * content type plus security headers: nosniff and a CSP that forbids any
+ * active content, so the response cannot execute markup even when opened
+ * directly as a document.
+ */
+export function sendFallbackSvg(res: Response): Response {
+  res.setHeader('Content-Type', 'image/svg+xml; charset=utf-8');
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Content-Security-Policy', "default-src 'none'; style-src 'unsafe-inline'; sandbox");
+  res.setHeader('Cache-Control', 'public, max-age=300');
+  return res.send(FALLBACK_SVG);
 }
 
 export const PENDING_UPLOAD_TTL_MS = 15 * 60 * 1000; // 15 minutes
@@ -298,34 +327,10 @@ contributionsRouter.post('/upload-intent', (req: Request, res: Response) => {
     if (resolvedId) event = inMemoryStore.events.get(resolvedId);
   }
 
-  if (!event) {
-    // Auto-register fallback live event in memory store so upload never fails in test/dev
-    const fallbackEvent: SonkhaEvent = {
-      id: eventId,
-      ownerId: 'usr-owner-001',
-      name: 'Event Album',
-      description: 'Sonkha event album',
-      eventDate: new Date().toISOString(),
-      timeZone: 'Africa/Lusaka',
-      visibility: 'public',
-      status: 'live',
-      albumStatus: 'active',
-      albumDurationDays: 90,
-      openedAt: new Date().toISOString(),
-      expiresAt: new Date(Date.now() + 90 * 24 * 60 * 60 * 1000).toISOString(),
-      gracePeriodDays: 30,
-      hardCapacity: 5000,
-      overflowBuffer: 500,
-      maxContributionsPerGuest: 50,
-      capacityPurchasePolicy: 'owner_and_selected',
-      accessCode: eventId.slice(0, 8).toUpperCase(),
-      createdAt: new Date().toISOString(),
-      updatedAt: new Date().toISOString(),
-    };
-    inMemoryStore.events.set(eventId, fallbackEvent);
-    event = fallbackEvent;
-  }
-
+  // Phase A.3 (Finding 2): unknown events are rejected outright. No implicit
+  // event fabrication, no hidden fallback — an unknown id must never mutate
+  // server state. Resolution (including access-code aliases) happens BEFORE
+  // authentication and any reservation side effects.
   if (!event) {
     return res.status(404).json({ error: 'Event not found' });
   }
@@ -673,30 +678,24 @@ contributionsRouter.post('/:id/remove', (req: Request, res: Response) => {
   });
 });
 
-// GET /api/media/:id - Serves media safely
-contributionsRouter.get('/media/:id', (req: Request, res: Response) => {
+// Phase A.3 (Finding 1): ONE media-by-id handler serves BOTH media endpoints
+// (this router's GET /media/:id and server.ts's GET /api/media/:id), so the
+// fallback and security headers cannot drift between them.
+export function serveMediaById(req: Request, res: Response): Response | void {
   const media = inMemoryStore.mediaStorage.get(req.params.id);
   if (!media) {
     // Fallback: check contribution placeholder or return generic SVG
     const contribution = inMemoryStore.contributions.get(req.params.id);
     if (contribution && contribution.state === 'accepted') {
-      // Return beautiful placeholder SVG
-      const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="800" height="600" viewBox="0 0 800 600">
-        <rect width="800" height="600" fill="#FBF9F5"/>
-        <rect x="20" y="20" width="760" height="560" rx="32" fill="#FFFFFF" stroke="#E7E5E4" stroke-width="2"/>
-        <circle cx="400" cy="260" r="70" fill="#2D4A3E" fill-opacity="0.08" stroke="#C85A32" stroke-width="3"/>
-        <path d="M400 225 L400 295 M365 260 L435 260" stroke="#C85A32" stroke-width="4" stroke-linecap="round"/>
-        <text x="400" y="390" fill="#1C1917" font-family="'Playfair Display', Georgia, serif" font-weight="bold" font-size="28" text-anchor="middle">Sonkha Moment</text>
-        <text x="400" y="425" fill="#78716C" font-family="'Plus Jakarta Sans', system-ui, sans-serif" font-size="16" text-anchor="middle">${contribution.contributorName} • Accepted Moment</text>
-      </svg>`;
-      res.setHeader('Content-Type', 'image/svg+xml');
-      res.setHeader('Cache-Control', 'public, max-age=86400');
-      return res.send(svg);
+      return sendFallbackSvg(res);
     }
     return res.status(404).send('Media not found');
   }
 
   res.setHeader('Content-Type', media.mimeType);
+  res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
   res.send(media.buffer);
-});
+}
+
+contributionsRouter.get('/media/:id', serveMediaById);

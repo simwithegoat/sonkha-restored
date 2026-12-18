@@ -4,7 +4,7 @@ import { fileURLToPath } from 'url';
 import dotenv from 'dotenv';
 import { eventsRouter } from './server/routes/events.ts';
 import { guestsRouter } from './server/routes/guests.ts';
-import { contributionsRouter } from './server/routes/contributions.ts';
+import { contributionsRouter, serveMediaById } from './server/routes/contributions.ts';
 import { capacityRouter } from './server/routes/capacity.ts';
 import { albumRouter } from './server/routes/album.ts';
 import { hostRouter } from './server/routes/host.ts';
@@ -55,29 +55,9 @@ app.use('/api/contributions', contributionsRouter);
 app.use('/api/capacity', capacityRouter);
 app.use('/api/album', albumRouter);
 
-// Forward /api/media to contributions media handler for convenience
-app.get('/api/media/:id', (req: Request, res: Response) => {
-  const media = inMemoryStore.mediaStorage.get(req.params.id);
-  if (!media) {
-    const contribution = inMemoryStore.contributions.get(req.params.id);
-    if (contribution && contribution.state === 'accepted') {
-      const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="800" height="600" viewBox="0 0 800 600">
-        <rect width="800" height="600" fill="#FAF7F2"/>
-        <rect x="20" y="20" width="760" height="560" rx="32" fill="#FFFFFF" stroke="#E8E2D8" stroke-width="2"/>
-        <circle cx="400" cy="260" r="70" fill="#2D4A3E" fill-opacity="0.08" stroke="#D96A45" stroke-width="3"/>
-        <path d="M400 225 L400 295 M365 260 L435 260" stroke="#D96A45" stroke-width="4" stroke-linecap="round"/>
-        <text x="400" y="390" fill="#221C19" font-family="'Playfair Display', Georgia, serif" font-weight="bold" font-size="28" text-anchor="middle">Sonkha Moment</text>
-        <text x="400" y="425" fill="#70675F" font-family="'Plus Jakarta Sans', system-ui, sans-serif" font-size="16" text-anchor="middle">${contribution.contributorName} • Accepted Moment</text>
-      </svg>`;
-      res.setHeader('Content-Type', 'image/svg+xml');
-      return res.send(svg);
-    }
-    return res.status(404).send('Media not found');
-  }
-  res.setHeader('Content-Type', media.mimeType);
-  res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
-  res.send(media.buffer);
-});
+// Forward /api/media to the shared media handler (Phase A.3: both media
+// endpoints run the SAME handler — identical fallback and headers).
+app.get('/api/media/:id', serveMediaById);
 
 async function startServer() {
   if (process.env.NODE_ENV === 'production') {

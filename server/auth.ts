@@ -4,6 +4,31 @@ import type { GuestSession } from './types.ts';
 
 const SECRET_SALT = process.env.SESSION_SIGNING_SECRET || 'sonkha-secure-salt-2026';
 
+// Phase A.3 (Finding 3): O(1) session validation. The previous linear scan
+// over all sessions made every validation more expensive as the session map
+// grew (O(n) per call, quadratic under load — a session-map exhaustion
+// amplifier). This tokenHash -> sessionId index makes steady-state lookup
+// constant-time; it self-heals if code mutates `guestSessions` directly
+// (tests do), rebuilding from the store on a miss or stale entry.
+const tokenHashIndex = new Map<string, string>(); // tokenHash -> session.id
+
+function findSessionByTokenHash(tokenHash: string): GuestSession | null {
+  const sessionId = tokenHashIndex.get(tokenHash);
+  if (sessionId !== undefined) {
+    const session = inMemoryStore.guestSessions.get(sessionId);
+    if (session && session.tokenHash === tokenHash) {
+      return session;
+    }
+  }
+  // Miss or stale entry (store mutated externally): rebuild once, retry.
+  tokenHashIndex.clear();
+  for (const [id, s] of inMemoryStore.guestSessions) {
+    tokenHashIndex.set(s.tokenHash, id);
+  }
+  const retryId = tokenHashIndex.get(tokenHash);
+  return retryId !== undefined ? (inMemoryStore.guestSessions.get(retryId) ?? null) : null;
+}
+
 export function hashToken(token: string): string {
   return crypto.createHash('sha256').update(token + SECRET_SALT).digest('hex');
 }
@@ -30,24 +55,24 @@ export function createGuestSession(eventId: string, displayName?: string): { tok
   };
 
   inMemoryStore.guestSessions.set(session.id, session);
+  tokenHashIndex.set(tokenHash, session.id);
   return { token, session };
 }
 
 export function validateGuestSession(token: string, requiredEventId?: string): GuestSession | null {
   if (!token) return null;
   const tokenHash = hashToken(token);
-  
-  for (const session of inMemoryStore.guestSessions.values()) {
-    if (session.tokenHash === tokenHash) {
-      // Check event binding
-      if (requiredEventId && session.eventId !== requiredEventId) {
-        return null; // Prevents cross-event usage
-      }
-      session.lastActiveAt = new Date().toISOString();
-      return session;
-    }
+
+  const session = findSessionByTokenHash(tokenHash);
+  if (!session) return null;
+
+  // Event binding (requiredEventId enforced by callers that resolve the
+  // canonical event first — see Phase A/A.1 call sites)
+  if (requiredEventId && session.eventId !== requiredEventId) {
+    return null; // Prevents cross-event usage
   }
-  return null;
+  session.lastActiveAt = new Date().toISOString();
+  return session;
 }
 
 export function generateOTP(): string {

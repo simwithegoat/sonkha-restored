@@ -7,10 +7,42 @@ export const guestsRouter = Router();
 // Rate limiter for OTP
 const otpRateLimits = new Map<string, { attempts: number; windowReset: number }>();
 
+// Phase A.3 (Finding 3): guest-session creation abuse control. Window-based
+// per-IP limit on POST /join — unrestricted joins allow session-map
+// exhaustion (each join mints a durable GuestSession). Legitimate guests join
+// once per event; the limit is generous for real use (retries, a few events)
+// but stops scripted flooding. Product rules unchanged: joining stays open
+// for EXISTING events with no registration, email or phone requirement, and
+// session lifetime semantics (90-day max design + future idle expiry) are
+// untouched.
+const JOIN_RATE_LIMIT = 10; // joins per window per IP
+const JOIN_RATE_WINDOW_MS = 60_000;
+const joinRateLimits = new Map<string, { count: number; windowReset: number }>();
+
+function isJoinRateLimited(ip: string, now = Date.now()): boolean {
+  const entry = joinRateLimits.get(ip);
+  if (!entry || entry.windowReset <= now) {
+    joinRateLimits.set(ip, { count: 1, windowReset: now + JOIN_RATE_WINDOW_MS });
+    return false;
+  }
+  entry.count += 1;
+  return entry.count > JOIN_RATE_LIMIT;
+}
+
+/** Test seam (not HTTP-reachable): deterministic rate-limit state per test. */
+export function __resetJoinRateLimiterForTests(): void {
+  joinRateLimits.clear();
+}
+
 // POST /api/guest/join
 // Joins an event without creating a permanent user account
 guestsRouter.post('/join', (req: Request, res: Response) => {
   const { eventId, displayName } = req.body;
+
+  // Phase A.3 (Finding 3): rate limit BEFORE any session side effect.
+  if (isJoinRateLimited(req.ip || 'unknown')) {
+    return res.status(429).json({ error: 'Too many session requests. Please wait a moment and try again.', code: 'RATE_LIMITED' });
+  }
 
   if (!eventId || typeof eventId !== 'string') {
     return res.status(400).json({ error: 'Event ID is required.' });
