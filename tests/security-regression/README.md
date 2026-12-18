@@ -40,39 +40,41 @@ above make up part of the passes). After SEC-01/02/03 remediation everything
 must be green and the two skipped placeholders must be implemented in the
 authenticated phase.
 
-## Current results — MEASURED (Phase A.2, 2026-12-17)
+## Current results — MEASURED (Phase A.3, 2026-12-18)
 
 The "Expected totals" paragraph above is **historical** (written at revision 2,
 before any remediation) and no longer matches the suite. Counts below were
-**actually run** on branch `arena/phase-a2-reservation-hardening` with
+**actually run** on branch `arena/phase-a3-security-remediation` with
 `npx vitest run tests/security-regression/` and `npm test` — they are measured
 numbers, not carried over from earlier reports:
 
 | Scope | Fail | Pass | Skip | Total | Command / exit |
 |---|---|---|---|---|---|
-| Focused `tests/security-regression/` | 9 | 60 | 0 | 69 | `npx vitest run tests/security-regression/` |
-| Full suite | 9 | 150 | 2 | 161 | `npm test` |
-| `npm run lint` (`tsc --noEmit`) | — | — | — | — | exit 0 |
+| Focused `tests/security-regression/` | 7 | 73 | 0 | 80 | `npx vitest run tests/security-regression/` |
+| Full suite | 7 | 180 | 2 | 189 | `npm test` |
+| `npm run lint` / `npx tsc --noEmit` | — | — | — | — | exit 0 |
 | `npm run build` | — | — | — | — | exit 0 |
 
 Suite growth since revision 2 (all additive): `sec-01b-identity-gaps.test.ts`
 (9, Phase A), `sec-04-phase-a1-upload-security.test.ts` (18, Phase A.1),
-`sec-05-phase-a2-reservation-hardening.test.ts` (17, Phase A.2). The original
-117-test body is unchanged apart from **fixture migrations prescribed by this
-package's own fixture note** (sec-02-upload-xss.test.ts: "if remediation adds
-authorization to /:id/confirm, add a valid guest token to the fixtures below —
-the payload-rejection contract is unchanged"): sec-02-upload-xss,
-sec-02-media-endpoints, sec-01-role-spoofing and sec-01b confirm fixtures now
-carry the reserving guest's real token. **No assertion was deleted, skipped,
-weakened or rewritten.**
+`sec-05-phase-a2-reservation-hardening.test.ts` (17, Phase A.2),
+`sec-06-phase-a3-remediation.test.ts` (17, Phase A.3), plus
+`tests/upload-queue-error-classification.test.ts` (11, Phase A.3). The
+original 117-test body is unchanged apart from **fixture migrations
+prescribed by this package's own fixture note** (sec-02-upload-xss.test.ts:
+"if remediation adds authorization to /:id/confirm, add a valid guest token
+to the fixtures below — the payload-rejection contract is unchanged"):
+sec-02-upload-xss, sec-02-media-endpoints, sec-01-role-spoofing and sec-01b
+confirm fixtures now carry the reserving guest's real token. **No assertion
+was deleted, skipped, weakened or rewritten.**
 
-Status flips vs the table above (boundary held, fixture note executed):
-SEC-02.1, SEC-02.2, SEC-02.3, SEC-02.4 (hostile payloads rejected at
-confirmation — magic-byte validation), SEC-02.7, SEC-02.8 (hostile plant and
-empty-confirm paths closed at confirm; the fixtures' documented alternative
-outcomes). Still red with their original reasons: SEC-02.6, SEC-02.9
-(nosniff — serve-side, Phase C) and SEC-03.1–3.7 (organizer authentication,
-Phase B).
+Status flips vs the table above (boundary held): SEC-02.1–2.4 (hostile
+payloads rejected at confirmation — magic-byte validation, Phase A.1),
+SEC-02.7 (hostile plant blocked at confirm, Phase A.1), **SEC-02.8 (static
+fallback SVG — genuinely fixed at the serve layer, Phase A.3)**, **SEC-02.6
+and SEC-02.9 (nosniff on all media responses + content-derived allowlisted
+types, Phase A.3)**. Still red: **SEC-03.1–3.7 only** (organizer
+authentication — Phase B, not started).
 
 ## What revision 2 changed (audit findings)
 
