@@ -41,7 +41,11 @@ export interface StoreState {
   events: Map<string, SonkhaEvent>;
   accessCodes: Map<string, string>; // code -> eventId
   guestSessions: Map<string, GuestSession>;
-  guestRecoveries: Map<string, { eventId: string; phoneHash: string; otpHash: string; expiresAt: number }>;
+  // Phase A.3 follow-up (RT-1): otpHash stores a salted DIGEST of the OTP
+  // (never the plaintext); attempts counts failed verifications (brute-force
+  // lockout) and uses counts successful verifications/recoveries (session-mint
+  // bound per issued code).
+  guestRecoveries: Map<string, { eventId: string; phoneHash: string; otpHash: string; expiresAt: number; attempts: number; uses: number }>;
   managers: Map<string, { id: string; eventId: string; email: string; name: string; permissions: ManagerPermissions }>;
   contributions: Map<string, Contribution>;
   mediaStorage: Map<string, { buffer: Buffer; mimeType: string; fileName: string }>;

@@ -33,13 +33,38 @@ export function hashToken(token: string): string {
   return crypto.createHash('sha256').update(token + SECRET_SALT).digest('hex');
 }
 
+/**
+ * Phase A.3 follow-up (RT-1): OTPs are stored and compared as salted digests
+ * only — never plaintext. Domain-separated from token hashes so a token hash
+ * can never be confused with an OTP hash.
+ */
+export function hashOtp(otp: string): string {
+  return hashToken(`otp:${otp}`);
+}
+
+/**
+ * Constant-time digest comparison. Inputs are hex digests of equal length in
+ * normal operation; unequal lengths fail closed without leaking timing about
+ * the digest contents.
+ */
+export function safeHashEqual(a: string, b: string): boolean {
+  if (typeof a !== 'string' || typeof b !== 'string' || a.length !== b.length || a.length === 0) {
+    return false;
+  }
+  return crypto.timingSafeEqual(Buffer.from(a, 'utf8'), Buffer.from(b, 'utf8'));
+}
+
 export function hashPhone(phone: string): string {
   // Normalize phone number (strip whitespace, dashes, plus)
   const normalized = phone.replace(/[^0-9]/g, '');
   return crypto.createHash('sha256').update(normalized + SECRET_SALT).digest('hex');
 }
 
-export function createGuestSession(eventId: string, displayName?: string): { token: string; session: GuestSession } {
+export function createGuestSession(
+  eventId: string,
+  displayName?: string,
+  opts?: { phoneNumberHash?: string; isVerified?: boolean },
+): { token: string; session: GuestSession } {
   const token = crypto.randomBytes(32).toString('hex');
   const tokenHash = hashToken(token);
   const now = new Date().toISOString();
@@ -49,10 +74,13 @@ export function createGuestSession(eventId: string, displayName?: string): { tok
     eventId,
     tokenHash,
     displayName: displayName?.trim() || 'Guest',
-    isVerified: false,
+    isVerified: opts?.isVerified === true,
     createdAt: now,
     lastActiveAt: now,
   };
+  if (opts?.phoneNumberHash) {
+    session.phoneNumberHash = opts.phoneNumberHash;
+  }
 
   inMemoryStore.guestSessions.set(session.id, session);
   tokenHashIndex.set(tokenHash, session.id);

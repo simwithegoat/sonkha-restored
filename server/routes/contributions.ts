@@ -181,6 +181,34 @@ export function getGuestActiveCount(guestSessionId: string, eventId: string): nu
     ).length;
 }
 
+// Phase A.3 follow-up (RT-1): per-guest quota must NOT reset by minting extra
+// sessions through recovery. For a phone-verified guest the active count is
+// aggregated across every session sharing the same phone identity in the same
+// event (recovered sessions carry the verified phone hash). Unverified QR/PIN
+// guests keep the plain per-session budget — phone verification stays optional
+// and no phone is required to join or upload.
+export function getGuestQuotaCount(session: { id: string; phoneNumberHash?: string }, eventId: string): number {
+  releaseExpiredPendingUploads(eventId);
+  const isActive = (c: { eventId: string; guestSessionId: string; contributorRole: string; state: string }) =>
+    c.eventId === eventId && c.contributorRole === 'guest' &&
+    (c.state === 'accepted' || c.state === 'pending_upload');
+
+  if (session.phoneNumberHash) {
+    const sessionIds = new Set<string>([session.id]);
+    for (const s of inMemoryStore.guestSessions.values()) {
+      if (s.eventId === eventId && s.phoneNumberHash === session.phoneNumberHash) {
+        sessionIds.add(s.id);
+      }
+    }
+    return Array.from(inMemoryStore.contributions.values())
+      .filter(c => isActive(c as never) && sessionIds.has((c as { guestSessionId: string }).guestSessionId))
+      .length;
+  }
+  return Array.from(inMemoryStore.contributions.values())
+    .filter(c => isActive(c as never) && (c as { guestSessionId: string }).guestSessionId === session.id)
+    .length;
+}
+
 // SEC-01 helper: guest identity comes only from a cryptographically issued
 // token (Authorization: Bearer header or the sonkha_guest_token cookie).
 function extractGuestToken(req: Request): string | undefined {
@@ -401,9 +429,11 @@ contributionsRouter.post('/upload-intent', (req: Request, res: Response) => {
     });
   }
 
-  // Per-guest limit check (ONLY applies to guests, never hosts or managers)
+  // Per-guest limit check (ONLY applies to guests, never hosts or managers).
+  // RT-1: phone-verified guests are quota-bound to their identity across all
+  // sessions — recovery-minted sessions cannot reset the 20-photo budget.
   if (role === 'guest' && guestSessionId) {
-    const activeCount = getGuestActiveCount(guestSessionId, event.id);
+    const activeCount = getGuestQuotaCount(session, event.id);
     if (activeCount >= event.maxContributionsPerGuest) {
       return res.status(429).json({
         error: `You have reached your limit of ${event.maxContributionsPerGuest} photos. Remove an existing photo to share another.`,
