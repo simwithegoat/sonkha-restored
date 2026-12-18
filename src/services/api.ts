@@ -65,6 +65,35 @@ export interface GuestSessionData {
   createdAt: string;
 }
 
+// Phase A.3 (Finding 4): structured API errors preserve the HTTP status code
+// (and the server's error code when present) so upload-queue logic can classify
+// failures precisely instead of matching on message text.
+export class ApiError extends Error {
+  readonly status: number;
+  readonly code?: string;
+  readonly body?: unknown;
+
+  constructor(message: string, status: number, code?: string, body?: unknown) {
+    super(message);
+    this.name = 'ApiError';
+    this.status = status;
+    this.code = code;
+    this.body = body;
+  }
+}
+
+async function toApiError(res: Response, fallbackMessage: string): Promise<ApiError> {
+  let body: any;
+  try {
+    body = await res.json();
+  } catch {
+    body = undefined;
+  }
+  const message = (body && typeof body.error === 'string' && body.error) || fallbackMessage;
+  const code = body && typeof body.code === 'string' ? body.code : undefined;
+  return new ApiError(message, res.status, code, body);
+}
+
 export const api = {
   // System diagnostics
   async getStatus() {
@@ -80,16 +109,13 @@ export const api = {
 
   async getEvent(id: string): Promise<{ event: EventDetails }> {
     const res = await fetch(`/api/events/${id}`);
-    if (!res.ok) throw new Error('Event not found');
+    if (!res.ok) throw await toApiError(res, 'Event not found');
     return res.json();
   },
 
   async getEventByCode(code: string): Promise<{ event: EventDetails }> {
     const res = await fetch(`/api/events/by-code/${encodeURIComponent(code)}`);
-    if (!res.ok) {
-      const err = await res.json().catch(() => ({}));
-      throw new Error(err.error || 'Event code not found');
-    }
+    if (!res.ok) throw await toApiError(res, 'Event code not found');
     return res.json();
   },
 
@@ -99,10 +125,7 @@ export const api = {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(data),
     });
-    if (!res.ok) {
-      const err = await res.json().catch(() => ({}));
-      throw new Error(err.error || 'Failed to create event');
-    }
+    if (!res.ok) throw await toApiError(res, 'Failed to create event');
     return res.json();
   },
 
@@ -112,10 +135,7 @@ export const api = {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ targetStatus }),
     });
-    if (!res.ok) {
-      const err = await res.json().catch(() => ({}));
-      throw new Error(err.error || 'Failed to update event status');
-    }
+    if (!res.ok) throw await toApiError(res, 'Failed to update event status');
     return res.json();
   },
 
@@ -125,10 +145,7 @@ export const api = {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ days }),
     });
-    if (!res.ok) {
-      const err = await res.json().catch(() => ({}));
-      throw new Error(err.error || 'Failed to extend album');
-    }
+    if (!res.ok) throw await toApiError(res, 'Failed to extend album');
     return res.json();
   },
 
@@ -143,10 +160,7 @@ export const api = {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ eventId, displayName }),
     });
-    if (!res.ok) {
-      const err = await res.json().catch(() => ({}));
-      throw new Error(err.error || 'Failed to join event');
-    }
+    if (!res.ok) throw await toApiError(res, 'Failed to join event');
     return res.json();
   },
 
@@ -157,7 +171,7 @@ export const api = {
     const res = await fetch(`/api/guest/me?eventId=${encodeURIComponent(eventId)}`, {
       headers: { Authorization: `Bearer ${token}` },
     });
-    if (!res.ok) throw new Error('Session expired or invalid');
+    if (!res.ok) throw await toApiError(res, 'Session expired or invalid');
     return res.json();
   },
 
@@ -167,10 +181,7 @@ export const api = {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ token, eventId, phoneNumber }),
     });
-    if (!res.ok) {
-      const err = await res.json().catch(() => ({}));
-      throw new Error(err.error || 'Failed to request OTP');
-    }
+    if (!res.ok) throw await toApiError(res, 'Failed to request OTP');
     return res.json();
   },
 
@@ -180,10 +191,7 @@ export const api = {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ token, eventId, phoneNumber, otp }),
     });
-    if (!res.ok) {
-      const err = await res.json().catch(() => ({}));
-      throw new Error(err.error || 'Invalid OTP');
-    }
+    if (!res.ok) throw await toApiError(res, 'Invalid OTP');
     return res.json();
   },
 
@@ -193,10 +201,7 @@ export const api = {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ eventId, phoneNumber, otp }),
     });
-    if (!res.ok) {
-      const err = await res.json().catch(() => ({}));
-      throw new Error(err.error || 'Failed to recover session');
-    }
+    if (!res.ok) throw await toApiError(res, 'Failed to recover session');
     return res.json();
   },
 
@@ -207,10 +212,7 @@ export const api = {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ email }),
     });
-    if (!res.ok) {
-      const err = await res.json().catch(() => ({}));
-      throw new Error(err.error || 'Failed to request verification code');
-    }
+    if (!res.ok) throw await toApiError(res, 'Failed to request verification code');
     return res.json();
   },
 
@@ -220,10 +222,7 @@ export const api = {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ email, otp }),
     });
-    if (!res.ok) {
-      const err = await res.json().catch(() => ({}));
-      throw new Error(err.error || 'Invalid or expired verification code');
-    }
+    if (!res.ok) throw await toApiError(res, 'Invalid or expired verification code');
     return res.json();
   },
 
@@ -231,7 +230,7 @@ export const api = {
     const res = await fetch('/api/host/events', {
       headers: { Authorization: `Bearer ${token}` },
     });
-    if (!res.ok) throw new Error('Failed to retrieve host events');
+    if (!res.ok) throw await toApiError(res, 'Failed to retrieve host events');
     return res.json();
   },
 
@@ -257,7 +256,7 @@ export const api = {
       guestSessionId ? `&guestSessionId=${encodeURIComponent(guestSessionId)}` : ''
     }`;
     const res = await fetch(url);
-    if (!res.ok) throw new Error('Failed to load contributions');
+    if (!res.ok) throw await toApiError(res, 'Failed to load contributions');
     return res.json();
   },
 
@@ -282,10 +281,7 @@ export const api = {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
     });
-    if (!res.ok) {
-      const err = await res.json().catch(() => ({}));
-      throw new Error(err.error || 'Upload intent rejected');
-    }
+    if (!res.ok) throw await toApiError(res, 'Upload intent rejected');
     return res.json();
   },
 
@@ -295,10 +291,7 @@ export const api = {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ fileDataUrl, width, height, token }),
     });
-    if (!res.ok) {
-      const err = await res.json().catch(() => ({}));
-      throw new Error(err.error || 'Failed to confirm upload');
-    }
+    if (!res.ok) throw await toApiError(res, 'Failed to confirm upload');
     return res.json();
   },
 
@@ -308,10 +301,7 @@ export const api = {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ token, organizerRole }),
     });
-    if (!res.ok) {
-      const err = await res.json().catch(() => ({}));
-      throw new Error(err.error || 'Failed to remove photo');
-    }
+    if (!res.ok) throw await toApiError(res, 'Failed to remove photo');
     return res.json();
   },
 
@@ -334,10 +324,7 @@ export const api = {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
     });
-    if (!res.ok) {
-      const err = await res.json().catch(() => ({}));
-      throw new Error(err.error || 'Failed to initiate purchase');
-    }
+    if (!res.ok) throw await toApiError(res, 'Failed to initiate purchase');
     return res.json();
   },
 
@@ -347,10 +334,7 @@ export const api = {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ purchaseId, simulateOutcome }),
     });
-    if (!res.ok) {
-      const err = await res.json().catch(() => ({}));
-      throw new Error(err.error || 'Payment verification failed');
-    }
+    if (!res.ok) throw await toApiError(res, 'Payment verification failed');
     return res.json();
   },
 
@@ -371,10 +355,7 @@ export const api = {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(data),
     });
-    if (!res.ok) {
-      const err = await res.json().catch(() => ({}));
-      throw new Error(err.error || 'Failed to appoint manager');
-    }
+    if (!res.ok) throw await toApiError(res, 'Failed to appoint manager');
     return res.json();
   },
 };

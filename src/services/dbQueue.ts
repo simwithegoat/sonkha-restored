@@ -1,6 +1,55 @@
 import { openDB, DBSchema, IDBPDatabase } from 'idb';
-import { api, ContributionItem } from './api';
+import { api, ApiError, ContributionItem } from './api';
 import { devStorage } from './devStorage';
+
+// Phase A.3 (Finding 4): precise upload-error classification. The previous
+// catch path matched on message text (and checked err.status on errors that
+// never carried one), so HTTP semantics were lost: terminal 4xx payloads
+// became "retryable", and every 429 — including transient capacity/rate
+// limits — was treated as terminal. Classification now uses the structured
+// ApiError status/code and maps to the queue's existing lifecycle states:
+//   - failed_terminal:        401/403 (needs re-join), 429 GUEST_LIMIT_REACHED
+//                             (needs user action), 400/404/413/415 and other
+//                             4xx (payload will never be accepted). Only an
+//                             explicit user retry re-queues these — no loops.
+//   - failed_retryable:       409 (reservation released — the A.2 fresh-
+//                             reservation recovery recovers on retry), 429
+//                             capacity/rate, 408, 5xx, unknown throws.
+//   - waiting_for_connection: network failures / offline — retried on reconnect.
+export type UploadStage = 'intent' | 'confirm';
+export type QueueErrorOutcome = 'failed_terminal' | 'failed_retryable' | 'waiting_for_connection';
+
+export function classifyUploadError(err: unknown, _stage: UploadStage = 'intent'): { outcome: QueueErrorOutcome; message: string } {
+  const status = err instanceof ApiError ? err.status : (err as { status?: unknown })?.status;
+  const code = err instanceof ApiError ? err.code : (err as { code?: unknown })?.code;
+  const message = (err instanceof Error ? err.message : String(err)) || 'Upload failed.';
+
+  if (typeof status !== 'number') {
+    // navigator.onLine is only a reliable offline signal when it is an
+    // explicit `false` (browser); Node's navigator has no onLine property.
+    const offline = typeof navigator !== 'undefined' && (navigator as { onLine?: boolean }).onLine === false;
+    if (offline || /Failed to fetch|NetworkError|Network request failed|fetch failed/i.test(message)) {
+      return { outcome: 'waiting_for_connection', message: 'Waiting for network connection.' };
+    }
+    return { outcome: 'failed_retryable', message };
+  }
+
+  if (status === 401 || status === 403) {
+    return { outcome: 'failed_terminal', message: `${message} (authentication or permission required — re-join the event and retry)` };
+  }
+  if (status === 409) {
+    return { outcome: 'failed_retryable', message: `${message} (reservation released — retrying will create a fresh reservation)` };
+  }
+  if (status === 429) {
+    return code === 'GUEST_LIMIT_REACHED'
+      ? { outcome: 'failed_terminal', message }
+      : { outcome: 'failed_retryable', message };
+  }
+  if (status >= 500 || status === 408) {
+    return { outcome: 'failed_retryable', message };
+  }
+  return { outcome: 'failed_terminal', message };
+}
 
 export type PhotoLifecycleState =
   | 'selected'
@@ -475,19 +524,12 @@ class QueueService {
       }
     } catch (err: any) {
       console.warn('[Sonkha Queue] Upload attempt paused for item:', item.id, err?.message || err);
-      const errorMsg = err?.message || 'Upload failed.';
+      // Phase A.3 (Finding 4): classify by structured status/code — terminal
+      // errors never re-enter the drain loop; transient ones stay retryable.
+      const { outcome, message } = classifyUploadError(err);
 
-      // If quota limit was reached (429), mark as terminal failure so reservation releases
-      if (errorMsg.includes('limit') || err?.status === 429 || errorMsg.includes('429')) {
-        item.status = 'failed_terminal';
-        item.errorMessage = errorMsg;
-      } else if (!navigator.onLine || errorMsg.includes('Failed to fetch') || errorMsg.includes('NetworkError') || errorMsg.includes('Network request failed')) {
-        item.status = 'waiting_for_connection';
-        item.errorMessage = 'Waiting for network connection.';
-      } else {
-        item.status = 'failed_retryable';
-        item.errorMessage = errorMsg;
-      }
+      item.status = outcome;
+      item.errorMessage = message;
 
       item.updatedAt = Date.now();
       await db.put('upload_queue', item);
