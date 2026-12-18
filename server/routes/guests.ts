@@ -12,8 +12,17 @@ const otpRateLimits = new Map<string, { attempts: number; windowReset: number }>
 guestsRouter.post('/join', (req: Request, res: Response) => {
   const { eventId, displayName } = req.body;
 
-  if (!eventId) {
+  if (!eventId || typeof eventId !== 'string') {
     return res.status(400).json({ error: 'Event ID is required.' });
+  }
+
+  // Phase A.2: displayName is untrusted — validate type and length before it
+  // is persisted as the session display name (later surfaced as contributor
+  // attribution and inside the SVG placeholder). Empty/omitted names keep
+  // defaulting to 'Guest' as before.
+  if (displayName !== undefined && displayName !== null &&
+      (typeof displayName !== 'string' || displayName.length > 100)) {
+    return res.status(400).json({ error: 'displayName must be a string of at most 100 characters.' });
   }
 
   const event = inMemoryStore.events.get(eventId);

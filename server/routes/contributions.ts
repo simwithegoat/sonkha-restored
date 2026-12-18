@@ -73,6 +73,28 @@ function mimeFamily(mime: string): string | null {
   }
 }
 
+// Phase A.2 input validation: untrusted JSON fields are runtime-checked before
+// use or persistence. Unexpected types and oversized values are rejected with
+// 400 rather than being carried through TypeScript casts.
+const MAX_IDEMPOTENCY_KEY_LENGTH = 200;
+const MAX_FILE_NAME_LENGTH = 255;
+const MAX_CAPTION_LENGTH = 2000;
+const MAX_DIMENSION_PX = 20000;
+
+function isBoundedString(value: unknown, maxLength: number): value is string {
+  return typeof value === 'string' && value.length > 0 && value.length <= maxLength;
+}
+
+function isValidDimension(value: unknown): value is number {
+  return typeof value === 'number' && Number.isInteger(value) && value >= 1 && value <= MAX_DIMENSION_PX;
+}
+
+/** Body `token` must be a string when present (empty string = not provided). */
+function bodyTokenIsTyped(req: Request): boolean {
+  const raw = (req.body ?? {}) as Record<string, unknown>;
+  return raw.token === undefined || raw.token === null || typeof raw.token === 'string';
+}
+
 export const PENDING_UPLOAD_TTL_MS = 15 * 60 * 1000; // 15 minutes
 
 // Helper: release abandoned pending upload reservations
@@ -243,6 +265,33 @@ contributionsRouter.post('/upload-intent', (req: Request, res: Response) => {
     return res.status(400).json({ error: 'eventId and idempotencyKey are required' });
   }
 
+  // Phase A.2: runtime validation of untrusted fields (types AND bounds).
+  if (typeof eventId !== 'string') {
+    return res.status(400).json({ error: 'eventId must be a string.' });
+  }
+  if (idempotencyKey.length > MAX_IDEMPOTENCY_KEY_LENGTH) {
+    return res.status(400).json({ error: 'idempotencyKey is too long.' });
+  }
+  if (!bodyTokenIsTyped(req)) {
+    return res.status(400).json({ error: 'token must be a string.' });
+  }
+  if (fileName !== undefined && fileName !== null && (typeof fileName !== 'string' || fileName.length > MAX_FILE_NAME_LENGTH)) {
+    return res.status(400).json({ error: `fileName must be a string of at most ${MAX_FILE_NAME_LENGTH} characters.` });
+  }
+  if (caption !== undefined && caption !== null && (typeof caption !== 'string' || caption.length > MAX_CAPTION_LENGTH)) {
+    return res.status(400).json({ error: `caption must be a string of at most ${MAX_CAPTION_LENGTH} characters.` });
+  }
+  if (byteSize !== undefined && byteSize !== null &&
+      (typeof byteSize !== 'number' || !Number.isFinite(byteSize) || byteSize < 0 || byteSize > MAX_BYTE_SIZE)) {
+    return res.status(400).json({ error: 'byteSize must be a number between 0 and 25MB.' });
+  }
+  if (width !== undefined && width !== null && !isValidDimension(width)) {
+    return res.status(400).json({ error: `width must be an integer between 1 and ${MAX_DIMENSION_PX}.` });
+  }
+  if (height !== undefined && height !== null && !isValidDimension(height)) {
+    return res.status(400).json({ error: `height must be an integer between 1 and ${MAX_DIMENSION_PX}.` });
+  }
+
   let event = inMemoryStore.events.get(eventId);
   if (!event) {
     const resolvedId = inMemoryStore.accessCodes.get(eventId.toUpperCase());
@@ -297,6 +346,12 @@ contributionsRouter.post('/upload-intent', (req: Request, res: Response) => {
     });
   }
 
+  // Phase A.2 (M1): release abandoned reservations BEFORE the idempotency
+  // lookup so a stale pending reservation is never mistaken for an active one.
+  // A terminal (rejected/deleted) reservation must never be revived — the retry
+  // proceeds to a FRESH reservation below instead.
+  releaseExpiredPendingUploads(event.id);
+
   // SEC-01: identity and role are derived EXCLUSIVELY from a cryptographically
   // validated guest token with mandatory event binding. Client-supplied
   // organizerRole/contributorRole/userId/guestSessionId are ignored entirely --
@@ -317,14 +372,19 @@ contributionsRouter.post('/upload-intent', (req: Request, res: Response) => {
   contributorName = session.displayName;
   role = 'guest';
 
-  // Phase A.1 (G2): idempotency is scoped to the RESOLVED (canonical) event id
-  // AND the authenticated guest session. A key used by another guest never
-  // resolves to that guest's contribution: no cross-guest replay, no key
-  // squatting, and no foreign contribution IDs in any response. Legitimate
-  // retries by the same guest — including via an access-code alias — still
-  // resolve to their own reservation.
+  // Idempotency semantics (Phase A.1 + A.2 / M1), scoped to the RESOLVED
+  // (canonical) event id AND the authenticated guest session:
+  //   - pending_upload (active) -> same reservation returned (retry-safe).
+  //   - accepted (completed)   -> same record returned; confirm is idempotent
+  //     and never overwrites media/metadata (no duplicate uploads).
+  //   - rejected / deleted (terminal) -> NOT matched: the terminal record is
+  //     preserved untouched and the retry receives a FRESH reservation after
+  //     quota and capacity checks. A terminal record can never trap a key.
+  // A key used by another guest never resolves to that guest's contribution:
+  // no cross-guest replay, no key squatting, no foreign contribution IDs.
   const existing = Array.from(inMemoryStore.contributions.values())
-    .find(c => c.eventId === event.id && c.guestSessionId === session.id && c.idempotencyKey === idempotencyKey);
+    .find(c => c.eventId === event.id && c.guestSessionId === session.id && c.idempotencyKey === idempotencyKey &&
+      (c.state === 'pending_upload' || c.state === 'accepted'));
 
   if (existing) {
     return res.json({
@@ -411,9 +471,17 @@ contributionsRouter.post('/:id/confirm', (req: Request, res: Response) => {
     return res.status(404).json({ error: 'Contribution intent not found' });
   }
 
+  // Phase A.2 (M1): synchronize the reservation TTL before state decisions —
+  // a slow confirm that arrives after expiry observes the released (rejected)
+  // state and can never re-accept a reservation whose slot was already freed.
+  releaseExpiredPendingUploads(contribution.eventId);
+
   // Identity: valid guest token only — body token first, then Authorization
   // header / cookie (same precedence as upload-intent and remove).
   const rawBody = (req.body ?? {}) as Record<string, unknown>;
+  if (!bodyTokenIsTyped(req)) {
+    return res.status(400).json({ error: 'token must be a string.' });
+  }
   const bodyToken = typeof rawBody.token === 'string' ? rawBody.token : undefined;
   const effectiveToken = bodyToken || extractGuestToken(req);
   const session = effectiveToken ? validateGuestSession(effectiveToken, contribution.eventId) : null;
@@ -425,8 +493,13 @@ contributionsRouter.post('/:id/confirm', (req: Request, res: Response) => {
     return res.status(403).json({ error: 'You are not authorized to confirm this upload.' });
   }
 
-  // State machine: idempotent re-confirm of an accepted contribution (legit
-  // client retry — never overwrites media), hard block on deleted/rejected.
+  // State machine — explicit eligibility allowlist (Phase A.2 / G3):
+  //   - accepted       -> idempotent 200 alreadyConfirmed for the owner's
+  //     retry; media and metadata are NEVER overwritten (immutable).
+  //   - pending_upload -> the only confirmable state; proceeds to media
+  //     validation below.
+  //   - anything else (deleted, rejected, unexpected/corrupt) -> 409; no
+  //     state resurrection and no blind fall-through.
   if (contribution.state === 'accepted') {
     const stats = getEventCapacityStats(contribution.eventId);
     return res.json({
@@ -441,16 +514,30 @@ contributionsRouter.post('/:id/confirm', (req: Request, res: Response) => {
       stats,
     });
   }
-  if (contribution.state === 'deleted' || contribution.state === 'rejected') {
+  if (contribution.state !== 'pending_upload') {
     return res.status(409).json({
       error: 'This contribution can no longer be confirmed.',
       code: 'CONTRIBUTION_NOT_CONFIRMABLE',
     });
   }
 
-  const { fileDataUrl, width, height } = rawBody as {
-    fileDataUrl?: unknown; width?: number; height?: number;
-  };
+  const { fileDataUrl } = rawBody as { fileDataUrl?: unknown };
+
+  // Phase A.2: dimension metadata is runtime-validated, never assumed.
+  let width: number | undefined;
+  if (rawBody.width !== undefined && rawBody.width !== null) {
+    if (!isValidDimension(rawBody.width)) {
+      return res.status(400).json({ error: `width must be an integer between 1 and ${MAX_DIMENSION_PX}.` });
+    }
+    width = rawBody.width;
+  }
+  let height: number | undefined;
+  if (rawBody.height !== undefined && rawBody.height !== null) {
+    if (!isValidDimension(rawBody.height)) {
+      return res.status(400).json({ error: `height must be an integer between 1 and ${MAX_DIMENSION_PX}.` });
+    }
+    height = rawBody.height;
+  }
 
   // Media is mandatory and decided by CONTENT (magic bytes). The stored MIME
   // type is derived from the sniffed signature — never from client claims.
@@ -514,6 +601,11 @@ contributionsRouter.post('/:id/remove', (req: Request, res: Response) => {
     return res.status(404).json({ error: 'Contribution not found' });
   }
 
+  // Phase A.2: body token must be a string when present (rejects type-confused
+  // objects/arrays/numbers before any credential evaluation).
+  if (!bodyTokenIsTyped(req)) {
+    return res.status(400).json({ error: 'token must be a string.' });
+  }
   const { token } = req.body;
   const event = inMemoryStore.events.get(contribution.eventId);
 
