@@ -1,6 +1,7 @@
 import { Router, type Request, type Response } from 'express';
 import crypto from 'crypto';
 import { inMemoryStore } from '../db.ts';
+import type { GuestRecoveryRecord } from '../db.ts';
 import { createGuestSession, validateGuestSession, hashPhone, hashOtp, safeHashEqual } from '../auth.ts';
 import { getGuestActiveCount } from './contributions.ts'; // TA-3: identical active-contribution semantics
 
@@ -124,6 +125,7 @@ const otpRequestByIp = new WindowedRateLimiter(5, OTP_WINDOW_MS); // request-otp
 const otpRequestByPhone = new WindowedRateLimiter(3, OTP_WINDOW_MS); // request-otp / 10min / phone
 const otpAttemptByIp = new WindowedRateLimiter(10, OTP_WINDOW_MS); // verify+recover attempts / 10min / client IP
 const recoverByIp = new WindowedRateLimiter(5, OTP_WINDOW_MS); // recover / 10min / client IP
+const recoverAttemptGlobal = new WindowedRateLimiter(100, OTP_WINDOW_MS); // Task 15 (F-1): global backstop on recovery attempts — bounds distributed guessing; refusal is indistinguishable from the per-IP limit
 const recoverMintByPhone = new WindowedRateLimiter(3, 60 * 60_000); // successful recoveries / hour / phone
 const recoverMintGlobal = new WindowedRateLimiter(30, 60 * 60_000); // global session-mint backstop
 
@@ -141,6 +143,7 @@ export function __resetJoinRateLimiterForTests(): void {
   otpRequestByPhone.reset();
   otpAttemptByIp.reset();
   recoverByIp.reset();
+  recoverAttemptGlobal.reset();
   recoverMintByPhone.reset();
   recoverMintGlobal.reset();
 }
@@ -273,7 +276,12 @@ guestsRouter.post('/request-otp', (req: Request, res: Response) => {
   const otp = String(crypto.randomInt(0, 1_000_000)).padStart(6, '0');
   const expiresAt = Date.now() + OTP_WINDOW_MS;
 
-  inMemoryStore.guestRecoveries.set(phoneHash, {
+  // Task 15 (F-1/F-2): the record is keyed by phone hash + event + REQUESTING
+  // session — a request replaces ONLY this session's own record, so another
+  // session can never silently clobber an outstanding code (Task 14 F-2).
+  // Verification and recovery share this one record per issued code, so the
+  // four-use maximum stays shared across both flows.
+  inMemoryStore.guestRecoveries.set(otpRecordKey(phoneHash, eventId, session.id), {
     eventId,
     phoneHash,
     otpHash: hashOtp(otp),
@@ -293,46 +301,115 @@ guestsRouter.post('/request-otp', (req: Request, res: Response) => {
   });
 });
 
-// Shared RT-1 OTP verification logic for verify-otp and recover: hashed,
-// constant-time comparison, failed-attempt lockout, and a per-code use cap so
-// one issued code can never mint unbounded sessions.
-//
-// Task 13 (TA-4): every consumption is BOUND to the event the code was issued
-// for, and (for verify-otp) to the requesting guest session. Binding failures
-// return the exact same non-oracle response as invalid/expired codes and count
-// toward the same failed-attempt lockout (five failed attempts — guesses or
-// mis-bound presentations — destroy the code).
+// ── Task 15 (F-1/F-2): isolated OTP record model ─────────────────────────────
+// Records are keyed by phone hash + event + REQUESTING guest session
+// (otpRecordKey), so every requester owns exactly one record per issued code:
+//   - verify-otp can only ever touch the calling session's own record;
+//   - request-otp refreshes only the calling session's own record;
+//   - /recover is session-independent (new-device continuity) and matches the
+//     digest against every unexpired record for the phone+event, but its
+//     failures burn only a PER-CALLER counter — never the records themselves.
+// The TA-4 binding fields remain on every record and are re-checked on use.
 const OTP_INVALID_RESPONSE = { status: 400 as const, error: 'Invalid or expired verification code.' };
 
-function consumeOtp(
+function otpRecordKey(phoneHash: string, eventId: string, sessionId: string): string {
+  return `${phoneHash}|${eventId}|${sessionId}`;
+}
+
+function takeOtpRecord(phoneHash: string, eventId: string, sessionId: string): GuestRecoveryRecord | undefined {
+  const key = otpRecordKey(phoneHash, eventId, sessionId);
+  const record = inMemoryStore.guestRecoveries.get(key);
+  if (!record) return undefined;
+  if (record.expiresAt < Date.now()) {
+    inMemoryStore.guestRecoveries.delete(key); // expired records are unusable and removed safely
+    return undefined;
+  }
+  return record;
+}
+
+// Atomic use consumption: the four-use cap is re-checked and the use is taken
+// in one synchronous step (no check-then-consume race).
+function commitOtpUse(record: GuestRecoveryRecord): { ok: true } | { ok: false; status: number; error: string; code?: string } {
+  if (record.uses >= OTP_MAX_USES) {
+    return { ok: false, status: 429, error: 'This verification code has been used too many times. Request a new one.', code: 'OTP_USE_LIMIT_REACHED' };
+  }
+  record.uses += 1;
+  return { ok: true };
+}
+
+// verify-otp consumption: touches ONLY the requesting session's own record.
+// Wrong codes and mis-shapes count against that record and five failures still
+// destroy it (the RT-1 brute-force lockout, preserved for the requester's own
+// channel). Foreign sessions cannot reach this record at all — attempts from
+// other sessions or from unauthenticated recovery never exhaust or invalidate
+// it (Task 14 F-1 closed).
+function consumeVerificationOtp(
   phoneHash: string,
   presentedOtp: unknown,
-  binding: { eventId: string; sessionId?: string },
+  binding: { eventId: string; sessionId: string },
 ): { ok: true } | { ok: false; status: number; error: string; code?: string } {
-  const recovery = inMemoryStore.guestRecoveries.get(phoneHash);
-  if (!recovery || recovery.expiresAt < Date.now()) {
-    if (recovery) inMemoryStore.guestRecoveries.delete(phoneHash);
+  const record = takeOtpRecord(phoneHash, binding.eventId, binding.sessionId);
+  if (!record) {
     return { ok: false, ...OTP_INVALID_RESPONSE };
   }
-  // TA-4: event binding (verify-otp AND recover) and requesting-session
-  // binding (verify-otp only — recover is new-device by design).
+  // TA-4 defense-in-depth: the record key already binds event and session, but
+  // the explicit binding checks remain in force.
   const bindingOk =
-    recovery.eventId === binding.eventId &&
-    (binding.sessionId === undefined || recovery.requestedSessionId === binding.sessionId);
+    record.eventId === binding.eventId &&
+    record.requestedSessionId === binding.sessionId;
   const validShape = typeof presentedOtp === 'string' && /^\d{6}$/.test(presentedOtp.trim());
-  const matches = bindingOk && validShape && safeHashEqual(hashOtp((presentedOtp as string).trim()), recovery.otpHash);
+  const matches = bindingOk && validShape && safeHashEqual(hashOtp((presentedOtp as string).trim()), record.otpHash);
   if (!matches) {
-    recovery.attempts += 1;
-    if (recovery.attempts >= OTP_MAX_FAILED_ATTEMPTS) {
-      inMemoryStore.guestRecoveries.delete(phoneHash); // brute-force lockout
+    record.attempts += 1;
+    if (record.attempts >= OTP_MAX_FAILED_ATTEMPTS) {
+      inMemoryStore.guestRecoveries.delete(otpRecordKey(phoneHash, binding.eventId, binding.sessionId)); // brute-force lockout
     }
     return { ok: false, ...OTP_INVALID_RESPONSE };
   }
-  if (recovery.uses >= OTP_MAX_USES) {
-    return { ok: false, status: 429, error: 'This verification code has been used too many times. Request a new one.', code: 'OTP_USE_LIMIT_REACHED' };
+  return commitOtpUse(record);
+}
+
+// /recover validation: session-independent by design (new-device continuity).
+// The digest is matched against every unexpired record for this phone+event so
+// each issued code keeps working for its holder regardless of who else failed.
+// ATTEMPT ACCOUNTING IS PER CALLER (resolved client IP): wrong codes burn only
+// the caller's own counter (five failures refuse that caller, non-oracle) and
+// can never destroy or exhaust anyone's record. Returns the matched record
+// WITHOUT consuming a use — consumption happens only on the success path
+// (Task 15 F-3).
+function validateRecoveryOtp(
+  phoneHash: string,
+  presentedOtp: unknown,
+  eventId: string,
+  caller: string,
+): { ok: true; record: GuestRecoveryRecord } | { ok: false } {
+  const now = Date.now();
+  const callerKey = `${phoneHash}|${eventId}|${caller}`;
+  const entry = inMemoryStore.recoveryAttempts.get(callerKey);
+  if (entry && entry.expiresAt > now && entry.count >= OTP_MAX_FAILED_ATTEMPTS) {
+    return { ok: false }; // caller lockout — same non-oracle response as a wrong code
   }
-  recovery.uses += 1;
-  return { ok: true };
+  const prefix = `${phoneHash}|${eventId}|`;
+  const validShape = typeof presentedOtp === 'string' && /^\d{6}$/.test(presentedOtp.trim());
+  let matched: GuestRecoveryRecord | undefined;
+  for (const [key, record] of inMemoryStore.guestRecoveries.entries()) {
+    if (!key.startsWith(prefix)) continue;
+    if (record.expiresAt < now) {
+      inMemoryStore.guestRecoveries.delete(key); // expired records are unusable and removed safely
+      continue;
+    }
+    if (validShape && safeHashEqual(hashOtp((presentedOtp as string).trim()), record.otpHash)) {
+      matched = record;
+      break;
+    }
+  }
+  if (!matched) {
+    const current = inMemoryStore.recoveryAttempts.get(callerKey);
+    const count = current && current.expiresAt > now ? current.count + 1 : 1;
+    inMemoryStore.recoveryAttempts.set(callerKey, { count, expiresAt: now + OTP_WINDOW_MS });
+    return { ok: false };
+  }
+  return { ok: true, record: matched };
 }
 
 // POST /api/guest/verify-otp
@@ -366,7 +443,7 @@ guestsRouter.post('/verify-otp', (req: Request, res: Response) => {
     }
   }
 
-  const result = consumeOtp(phoneHash, otp, { eventId, sessionId: session.id });
+  const result = consumeVerificationOtp(phoneHash, otp, { eventId, sessionId: session.id });
   if (!result.ok) {
     return res.status(result.status).json({ error: result.error, ...(result.code ? { code: result.code } : {}) });
   }
@@ -394,14 +471,22 @@ guestsRouter.post('/recover', (req: Request, res: Response) => {
   if (recoverByIp.hit(clientIp)) {
     return res.status(429).json({ error: 'Too many recovery attempts. Please wait and try again.', code: 'RATE_LIMITED' });
   }
+  // Task 15 (F-1): global backstop bounds distributed guessing; the refusal is
+  // indistinguishable from the per-IP limit (non-oracle).
+  if (recoverAttemptGlobal.hit('global')) {
+    return res.status(429).json({ error: 'Too many recovery attempts. Please wait and try again.', code: 'RATE_LIMITED' });
+  }
 
   const phoneHash = hashPhone(phoneNumber);
-  // Task 13 (TA-4): recover validates the EVENT the code was issued for, but
-  // not the requesting session — recovery supports new-device continuity.
-  const result = consumeOtp(phoneHash, otp, { eventId });
-  if (!result.ok) {
-    return res.status(result.status).json({ error: result.error, ...(result.code ? { code: result.code } : {}) });
+  // Task 15 (F-1/F-3): session-independent validation (new-device continuity)
+  // with per-caller attempt accounting — wrong codes burn only this caller's
+  // counter and can never destroy the record. A matching code is validated
+  // BEFORE any side effect, so a failed recovery consumes nothing.
+  const validated = validateRecoveryOtp(phoneHash, otp, eventId, clientIp);
+  if (!validated.ok) {
+    return res.status(OTP_INVALID_RESPONSE.status).json({ error: OTP_INVALID_RESPONSE.error });
   }
+  const record = validated.record;
 
   // Find previous verified session for this event and phone hash
   let matchedSession: any = null;
@@ -412,6 +497,10 @@ guestsRouter.post('/recover', (req: Request, res: Response) => {
     }
   }
 
+  // Task 15 (F-3): no eligible prior session → the pre-existing 404 response,
+  // WITHOUT consuming a use. This check runs only after the digest matched, so
+  // the 404 never reveals session existence to callers without a valid code
+  // (no new enumeration surface).
   if (!matchedSession) {
     return res.status(404).json({
       error: 'No prior contributions found associated with this phone number for this event.',
@@ -420,9 +509,22 @@ guestsRouter.post('/recover', (req: Request, res: Response) => {
 
   // RT-1: session-mint limits are enforced BEFORE creation. Per-phone and
   // global caps mean repeated recovery can never mint unbounded sessions even
-  // with fresh OTPs or rotated request parameters.
+  // with fresh OTPs or rotated request parameters. A use-cap refusal must not
+  // burn mint budget either, so the cap is checked before the mint limiters
+  // and re-checked atomically at consumption below.
+  if (record.uses >= OTP_MAX_USES) {
+    return res.status(429).json({ error: 'This verification code has been used too many times. Request a new one.', code: 'OTP_USE_LIMIT_REACHED' });
+  }
   if (recoverMintByPhone.hit(phoneHash) || recoverMintGlobal.hit('global')) {
     return res.status(429).json({ error: 'Too many recovery sessions have been created. Please wait and try again.', code: 'RECOVERY_SESSION_LIMIT' });
+  }
+
+  // Task 15 (F-3): exactly one use is consumed per successful recovery, in a
+  // single synchronous step that re-checks the four-use cap (no race window —
+  // every step of this handler is synchronous).
+  const committed = commitOtpUse(record);
+  if (!committed.ok) {
+    return res.status(committed.status).json({ error: committed.error, code: committed.code });
   }
 
   // Generate fresh session token for the same human identity: the recovered

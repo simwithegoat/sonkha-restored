@@ -37,17 +37,37 @@ if (isSupabaseConfigured) {
 // ATOMIC IN-MEMORY ENGINE & STORE FOR IMMEDIATE OUT-OF-THE-BOX OPERATION & TESTS
 // ============================================================================
 
+// Task 15 (F-1/F-2): one OTP record per requesting guest session (see the
+// StoreState field comments below for the full security semantics).
+export interface GuestRecoveryRecord {
+  eventId: string;
+  phoneHash: string;
+  otpHash: string;
+  expiresAt: number;
+  attempts: number;
+  uses: number;
+  requestedSessionId: string;
+}
+
 export interface StoreState {
   events: Map<string, SonkhaEvent>;
   accessCodes: Map<string, string>; // code -> eventId
   guestSessions: Map<string, GuestSession>;
   // Phase A.3 follow-up (RT-1): otpHash stores a salted DIGEST of the OTP
-  // (never the plaintext); attempts counts failed verifications (brute-force
-  // lockout) and uses counts successful verifications/recoveries (session-mint
-  // bound per issued code). Task 13 (TA-4): records are bound to the event
-  // AND the requesting guest session — verify-otp enforces both; recover
-  // enforces the event only (new-device continuity).
-  guestRecoveries: Map<string, { eventId: string; phoneHash: string; otpHash: string; expiresAt: number; attempts: number; uses: number; requestedSessionId: string }>;
+  // (never the plaintext). Task 15 (F-1/F-2): records are keyed by
+  // phoneHash|eventId|sessionId — one record per requesting guest session, so
+  // one requester can never overwrite, exhaust, or invalidate another
+  // requester's record. `attempts` counts failed presentations by the OWNING
+  // session via verify-otp (five failures destroy the owner's record — the
+  // RT-1 brute-force lockout, preserved); `uses` counts successful
+  // verification+recovery consumptions of THIS issued code (four-use maximum,
+  // shared across both flows exactly as in the single-record model).
+  guestRecoveries: Map<string, GuestRecoveryRecord>;
+  // Task 15 (F-1): per-caller recovery attempt accounting, keyed
+  // phoneHash|eventId|caller (resolved client IP). Unauthenticated /recover
+  // guesses burn only the caller's own counter (five failures refuse that
+  // caller, non-oracle) and can never destroy anyone's OTP record.
+  recoveryAttempts: Map<string, { count: number; expiresAt: number }>;
   managers: Map<string, { id: string; eventId: string; email: string; name: string; permissions: ManagerPermissions }>;
   contributions: Map<string, Contribution>;
   mediaStorage: Map<string, { buffer: Buffer; mimeType: string; fileName: string }>;
@@ -61,6 +81,7 @@ export const inMemoryStore: StoreState = {
   accessCodes: new Map(),
   guestSessions: new Map(),
   guestRecoveries: new Map(),
+  recoveryAttempts: new Map(),
   managers: new Map(),
   contributions: new Map(),
   mediaStorage: new Map(),
