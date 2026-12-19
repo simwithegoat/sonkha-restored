@@ -17,8 +17,12 @@ import type { SonkhaEvent } from '../../server/types';
  *
  * TA-4 — OTP binding: codes are bound to their issuing EVENT (verify-otp and
  *   recover) and to the REQUESTING SESSION (verify-otp only — recover is
- *   new-device by design). Binding failures use the same non-oracle response
- *   as invalid/expired codes and count toward the same failed-attempt lockout.
+ *   new-device by design). Task 15 (F-1/F-4): every failure response is the
+ *   same non-oracle body as invalid/expired codes; a requester's own wrong
+ *   codes count toward the five-failure lockout on their OWN record, while
+ *   foreign sessions and unauthenticated recovery attempts can neither burn
+ *   another record's attempts/uses nor destroy it (asserted here and in
+ *   sec-09).
  */
 
 describe('SEC-08 (Task 13): TA-3 identity binding + TA-4 OTP binding', () => {
@@ -231,7 +235,7 @@ describe('SEC-08 (Task 13): TA-3 identity binding + TA-4 OTP binding', () => {
   });
 
   // ── T-4.3 — requesting-session binding for verify-otp ────────────────────
-  it('T-4.3: only the requesting session can use a verification code (non-oracle, no burn)', async () => {
+  it('T-4.3: only the requesting session can use a verification code (non-oracle; foreign attempts burn neither attempts nor uses)', async () => {
     const P = '+260974300001';
     const tVic = await join('Victim');
     const tAtk = await join('Attacker');
@@ -245,8 +249,15 @@ describe('SEC-08 (Task 13): TA-3 identity binding + TA-4 OTP binding', () => {
     const atkSession = Array.from(inMemoryStore.guestSessions.values()).find(s => s.displayName === 'Attacker')!;
     expect(atkSession.phoneNumberHash, 'attacker identity must stay unset').toBeUndefined();
 
-    // Binding failures burn no uses: the legitimate holder still succeeds
-    expect((await verify(tVic, P, c)).status, 'victim verification must survive the failed claim').toBe(200);
+    // Task 15 (F-4): "no burn" is ASSERTED for both counters — foreign
+    // attempts burn neither attempts nor uses on the victim's record.
+    const vicSession = Array.from(inMemoryStore.guestSessions.values()).find(s => s.displayName === 'Victim')!;
+    const record = inMemoryStore.guestRecoveries.get(`${hashPhone(P)}|${demoEvent.id}|${vicSession.id}`)!;
+    expect(record.attempts, 'foreign attempts must not count against the victim record').toBe(0);
+    expect(record.uses, 'foreign attempts must not consume victim uses').toBe(0);
+
+    // The legitimate holder still succeeds
+    expect((await verify(tVic, P, c)).status, 'victim verification must survive the failed claims').toBe(200);
   });
 
   // ── T-4.4 — legitimate same-session flow is preserved ────────────────────
@@ -268,11 +279,11 @@ describe('SEC-08 (Task 13): TA-3 identity binding + TA-4 OTP binding', () => {
     const P = '+260974500001';
     const tA = await join('Shape');
     const c = await codeFor(tA, P);
-    const record = inMemoryStore.guestRecoveries.get(hashPhone(P))!;
+    const shapeSession = Array.from(inMemoryStore.guestSessions.values()).find(s => s.displayName === 'Shape')!;
+    // Task 15 (F-1/F-2): the record is keyed by phone hash + event + session
+    const record = inMemoryStore.guestRecoveries.get(`${hashPhone(P)}|${demoEvent.id}|${shapeSession.id}`)!;
     expect(record.eventId).toBe(demoEvent.id);
-    expect(record.requestedSessionId, 'record must name the requesting session').toBe(
-      Array.from(inMemoryStore.guestSessions.values()).find(s => s.displayName === 'Shape')!.id,
-    );
+    expect(record.requestedSessionId, 'record must name the requesting session').toBe(shapeSession.id);
     expect(record.otpHash).toMatch(/^[a-f0-9]{64}$/);
     expect(record.otpHash).not.toBe(c);
   });

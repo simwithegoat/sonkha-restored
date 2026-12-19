@@ -144,18 +144,22 @@ describe('SEC-07 (Phase A.3 follow-up): RT-1 recovery abuse + RT-3 limiter keyin
 
   // ── Scenario 3: OTP brute force is impossible ─────────────────────────────
   it('3. repeated wrong OTP attempts lock the code out — brute force fails', async () => {
-    const { otp, phone } = await verifiedChain('+260970000555');
-    const junk = await join('Attacker');
-    const attackerToken = junk.json.token as string;
+    // Task 15 (F-1/F-4): brute-force protection is preserved on the
+    // REQUESTER's own channel — five wrong codes from the owning session
+    // destroy the record. (Pre-Task-15 this scenario used a foreign session,
+    // which asserted the Task 14 F-1 vulnerability as a property; foreign and
+    // unauthenticated attempts can no longer destroy anyone's record — see
+    // sec-09 T-15.1/T-15.2 for those isolation properties.)
+    const { token, otp, phone } = await verifiedChain('+260970000555');
 
     for (let i = 0; i < 5; i++) {
       const r = await post('/api/guest/verify-otp', {
-        token: attackerToken, eventId: demoEvent.id, phoneNumber: phone, otp: '000000',
+        token, eventId: demoEvent.id, phoneNumber: phone, otp: '000000',
       });
       expect(r.status).toBe(400);
     }
-    // After 5 failed attempts the code is destroyed — the CORRECT code no
-    // longer works, and no session was created.
+    // After 5 failed attempts the requester's code is destroyed — the CORRECT
+    // code no longer works on any channel, and no session was created.
     const withCorrect = await post('/api/guest/recover', { eventId: demoEvent.id, phoneNumber: phone, otp });
     expect(withCorrect.status, 'locked-out code must stay dead').toBe(400);
     expect(inMemoryStore.guestRecoveries.size, 'the dead record is removed').toBe(0);
