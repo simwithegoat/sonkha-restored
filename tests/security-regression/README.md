@@ -40,7 +40,7 @@ above make up part of the passes). After SEC-01/02/03 remediation everything
 must be green and the two skipped placeholders must be implemented in the
 authenticated phase.
 
-## Current results — MEASURED (Task 13 TA-3/TA-4 remediation, 2026-12-18)
+## Current results — MEASURED (Task 15 OTP record isolation, 2026-12-19)
 
 The "Expected totals" paragraph above is **historical** (written at revision 2,
 before any remediation) and no longer matches the suite. Counts below were
@@ -50,8 +50,8 @@ numbers, not carried over from earlier reports:
 
 | Scope | Fail | Pass | Skip | Total | Command / exit |
 |---|---|---|---|---|---|
-| Focused `tests/security-regression/` | 7 | 95 | 0 | 102 | `npx vitest run tests/security-regression/` |
-| Full suite | 7 | 202 | 2 | 211 | `npm test` |
+| Focused `tests/security-regression/` | 7 | 104 | 0 | 111 | `npx vitest run tests/security-regression/` |
+| Full suite | 7 | 211 | 2 | 220 | `npm test` |
 | `npm run lint` / `npx tsc --noEmit` | — | — | — | — | exit 0 |
 | `npm run build` | — | — | — | — | exit 0 |
 
@@ -60,7 +60,8 @@ Suite growth since revision 2 (all additive): `sec-01b-identity-gaps.test.ts`
 `sec-05-phase-a2-reservation-hardening.test.ts` (17, Phase A.2),
 `sec-06-phase-a3-remediation.test.ts` (17, Phase A.3),
 `sec-07-rt1-rt3-remediation.test.ts` (11, Phase A.3 follow-up),
-`sec-08-ta3-ta4-identity-otp-binding.test.ts` (11, Task 13), plus
+`sec-08-ta3-ta4-identity-otp-binding.test.ts` (11, Task 13),
+`sec-09-otp-record-isolation.test.ts` (9, Task 15), plus
 `tests/upload-queue-error-classification.test.ts` (11, Phase A.3). The
 original 117-test body is unchanged apart from **fixture migrations
 prescribed by this package's own fixture note** (sec-02-upload-xss.test.ts:
@@ -68,7 +69,16 @@ prescribed by this package's own fixture note** (sec-02-upload-xss.test.ts:
 to the fixtures below — the payload-rejection contract is unchanged"):
 sec-02-upload-xss, sec-02-media-endpoints, sec-01-role-spoofing and sec-01b
 confirm fixtures now carry the reserving guest's real token. **No assertion
-was deleted, skipped, weakened or rewritten.**
+was deleted, skipped or weakened.** Task 15 made one semantic update to an
+existing test, mandated by its own acceptance criteria: sec-07 scenario 3
+previously drove its five wrong attempts through a **foreign** session and
+asserted the victim's code died — that encoded the Task 14 F-1 vulnerability
+as a property. It now uses the **requester's own** session (preserving the
+five-failure brute-force destruction guarantee verbatim), and the foreign /
+unauthenticated isolation properties are asserted in sec-09 T-15.1/T-15.2.
+sec-08 T-4.3/T-4.5 were updated to the Task 15 per-session record key with
+explicit `attempts`/`uses` assertions ("no burn" is now demonstrated for both
+counters).
 
 Status flips vs the table above (boundary held): SEC-02.1–2.4 (hostile
 payloads rejected at confirmation — magic-byte validation, Phase A.1),
