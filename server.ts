@@ -1,7 +1,7 @@
+import 'dotenv/config';
 import express, { type Request, type Response } from 'express';
 import path from 'path';
 import { fileURLToPath } from 'url';
-import dotenv from 'dotenv';
 import { eventsRouter } from './server/routes/events.ts';
 import { guestsRouter } from './server/routes/guests.ts';
 import { contributionsRouter, serveMediaById } from './server/routes/contributions.ts';
@@ -9,8 +9,6 @@ import { capacityRouter } from './server/routes/capacity.ts';
 import { albumRouter } from './server/routes/album.ts';
 import { hostRouter } from './server/routes/host.ts';
 import { isSupabaseConfigured, inMemoryStore } from './server/db.ts';
-
-dotenv.config();
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
