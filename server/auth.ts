@@ -2,7 +2,11 @@ import crypto from 'crypto';
 import { inMemoryStore } from './db.ts';
 import type { GuestSession } from './types.ts';
 
-const SECRET_SALT = process.env.SESSION_SIGNING_SECRET || 'sonkha-secure-salt-2026';
+const rawSecret = process.env.SESSION_SIGNING_SECRET?.trim();
+if (!rawSecret && process.env.NODE_ENV === 'production') {
+  throw new Error('SESSION_SIGNING_SECRET is required in production.');
+}
+const SECRET_SALT = rawSecret || 'sonkha-secure-salt-2026';
 
 // Phase A.3 (Finding 3): O(1) session validation. The previous linear scan
 // over all sessions made every validation more expensive as the session map
