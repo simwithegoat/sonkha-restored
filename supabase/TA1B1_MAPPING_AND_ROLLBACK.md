@@ -1,6 +1,6 @@
 # SONKHA — TA-1B.1 MIGRATION BUNDLE: MAPPING, VERIFICATION & ROLLBACK
 
-**Status:** authored, syntax-validated, **not executed anywhere**. Ready for founder review/approval before any staging application.
+**Status:** authored, syntax-validated, **not executed anywhere**. Staging service-role authentication **confirmed HTTP 200** (founder-confirmed 2026-12-25 from the founder's local environment; no credential values recorded anywhere in this bundle). Ready for founder-approved staging execution.
 **Base commit:** `47983f8` (origin/main; sandbox fast-forwarded `baf6ae6` → `c2cd8fe` → `47983f8`, tree clean before authoring).
 **Authority:** Phase B Decision Register D1–D10; Phase B.1 Assessment Deliverable D.1/D.2/D.3; Task 21 deployed-schema capture; Task 24 staging findings.
 
@@ -18,7 +18,7 @@ Both SQL files parse cleanly under the PostgreSQL grammar (verified with pglast:
 ### Pre-apply gates (all must hold before execution)
 
 1. **Staging is empty:** `SELECT count(*) FROM information_schema.tables WHERE table_schema='public' AND table_type='BASE TABLE';` → **0** (verified Task 24; re-verify at apply time).
-2. **Staging credential authenticates:** your actual `SUPABASE_SERVICE_ROLE_KEY` returning **HTTP 200** against SONKHA-STAGING REST. *Status at authoring: still unresolved (401 in Task 26d/e; body-capture diagnostic pending on your machine).* Authoring does not depend on it; execution/verification does.
+2. **Staging credential authenticates:** ✅ **CONFIRMED — HTTP 200** (founder-confirmed 2026-12-25: staging service-role authentication succeeded against SONKHA-STAGING REST from the founder's local environment. No credential values are recorded in this repository, bundle, or documentation.)
 3. **Apply route decided (founder):** the repo also contains three older migration files (`20261011…`, `20261029…`, `20261101…_v3`) and `supabase/storage_setup.sql`, which this bundle supersedes **for the staging bootstrap**. Apply files 1→2 in order via the SQL editor, **or** via Supabase CLI only after deciding migration-history repair. Do not blindly `db push` all files: staging has no recorded migration history (`list_migrations` empty, Task 24), and replaying v1→v2→v3→TA-1b.1 is untested.
 4. **Production is out of scope:** this bundle assumes empty tables (see §4). Never apply to production as-is.
 
@@ -224,7 +224,7 @@ This bundle must **never** be applied to production verbatim:
 
 ## 5. Open items for founder
 
-1. **Execution gate (unchanged):** actual-key HTTP 200 confirmation outstanding on your machine; bundle execution waits on it + your approval.
+1. **Execution gate — authentication RESOLVED:** staging service-role authentication confirmed **HTTP 200** by the founder (2026-12-25, founder's local environment; no credentials exposed or recorded). Remaining pre-execution gates are founder apply approval and the apply-route decision (§0 gate 3).
 2. **Antigravity final review:** no separate Antigravity review artifact was located in the repository or workspace at authoring time. This bundle rests on the Phase B.1 Assessment, the D1–D10 register (incl. Addendum 1), Task 21/24 captures, and the fresh 2026-12-25 policy/FK/default reads. If you hold an Antigravity review elsewhere, diff it against §3 before applying.
 3. **Apply route / migration-history decision** (§0 gate 3).
 4. **Storage owner-branch fix (§3.3):** confirm the intentional behaviour change (owner storage reads become functional).
