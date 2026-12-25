@@ -11,6 +11,7 @@
 | 1 | `supabase/migrations/20261225000000_ta1b1_baseline.sql` | Deployed-schema parity baseline (D7 migration #1): 16 tables, 11 named indexes (+ constraint indexes), 5 functions, 3 triggers, 25 public policies, 3 storage policies, private `sonkha-media` bucket |
 | 2 | `supabase/migrations/20261225000001_ta1b1_forward_hardening.sql` | Forward migration (D7 migration #2+): D5 visibility default, D.2.1–D.2.5 additive schema, D4 policy/EXECUTE/grant lock-down |
 | 3 | `supabase/TA1B1_MAPPING_AND_ROLLBACK.md` | This document |
+| 4 | `supabase/TA1B1_ROLLBACK_FORWARD.sql` | **Exact reverse SQL for file 2** (steps R9–R1: grants, EXECUTE, default privileges, policies, drops, visibility default). Deliberately outside `migrations/` so it can never be picked up as a forward migration. Grammar-validated, never executed |
 
 Both SQL files parse cleanly under the PostgreSQL grammar (verified with pglast: 128 + 51 statements). Parsing proves grammar only — **no statement has been executed** against any database.
 
@@ -47,7 +48,7 @@ Verification: `SELECT count(*) FROM pg_constraint WHERE contype='f' AND connames
 
 | Fact | Provision | Verification |
 |---|---|---|
-| 11 named indexes (events status; access-codes event; contributions event/state, guest-session, accepted-timeline partial, storage-path; guest_sessions event, token-hash; activity_logs event; notifications recipient; access-code-rate-limits blocked partial) | Baseline §18 verbatim | `SELECT indexname FROM pg_indexes WHERE schemaname='public' AND indexname LIKE 'idx_%' ORDER BY 1;` → baseline 11 + forward 5 (`idx_guest_recoveries_expires`, `idx_guest_sessions_expires`, `idx_recovery_attempts_expires`, `idx_organizer_sessions_*` ×3, `idx_rate_limits_blocked`) = 17 named `idx_*` |
+| 11 named indexes (events status; access-codes event; contributions event/state, guest-session, accepted-timeline partial, storage-path; guest_sessions event, token-hash; activity_logs event; notifications recipient; access-code-rate-limits blocked partial) | Baseline §18 verbatim (11). Forward adds **7**: `idx_guest_recoveries_expires`, `idx_guest_sessions_expires`, `idx_recovery_attempts_expires`, `idx_organizer_sessions_user`, `idx_organizer_sessions_expires`, `idx_organizer_sessions_idle_expires`, `idx_rate_limits_blocked`. **Corrected total: 18 named `idx_*`** (an earlier draft misstated forward as 5 / total as 17; the SQL was always 7/18 — no index removed to fit a count) | `SELECT indexname FROM pg_indexes WHERE schemaname='public' AND strpos(indexname,'idx_')=1 ORDER BY 1;` → **18 rows**. Total `pg_indexes` public rows = **49** (baseline 37 = 11 named + 16 PK + 10 unique; forward +12 = 7 named + 3 PK + 2 unique incl. `organizer_sessions.token_hash` and the `guest_recoveries` redesigned key) |
 | 5 functions: `reserve_contribution_slot`, `confirm_contribution_upload`, `remove_contribution`, `verify_event_access_code` (SECURITY DEFINER, `search_path=''`) + `set_updated_at` (INVOKER trigger fn) | Baseline §2 + §19: bodies verbatim from v3 except `gen_random_uuid()` substitution (2 sites) | V5 |
 | 3 triggers: `trg_events_updated_at`, `trg_manager_permissions_updated_at`, `trg_profiles_updated_at` (BEFORE UPDATE → `set_updated_at()`) | Baseline §3/§4/§7; forward adds `trg_recovery_attempts_updated_at` (F4) → 4 total | `SELECT trigger_name, event_object_table FROM information_schema.triggers WHERE trigger_schema='public' ORDER BY 1;` → 4 rows |
 
@@ -66,13 +67,23 @@ Forward **F7** (D4) then removes the public surface:
 | `"Public can view accepted contributions"` (contributions SELECT) | **Dropped** | Organizer policy + INSERT deny (`false`) unchanged |
 | `"Media objects readable for visible events"` | **Recreated** as `"Organizers read media for their events"` without the public branch (owner / manager-`can_view_album` branches verbatim) | Organizers only |
 | `"Storage read access"` | **Recreated** without the public-accepted-photo branch (owner / permitted-manager branches verbatim) | Organizers only; guests via Express signed URLs (B.5) |
-| All other 20 public policies (profiles ×3, access codes ×2, rate limits deny, memberships ×2, permissions ×2, guest-session/recovery/grant denies, capacity, payments, album extensions, activity logs, notifications, contributions INSERT deny) | Unchanged from deployed | As deployed |
+| All other **22** public policies (events owner-manage + manager-read ×2; profiles ×3; access codes ×2; rate-limits deny ×1; memberships ×2; permissions ×2; guest-session/recovery/grant denies ×3; contributions organizer-read (baseline-adopted) + INSERT deny ×2; capacity ×1; payments ×1; album extensions ×1; activity logs ×1; notifications ×1) | Unchanged by the forward migration, verbatim from deployed. Final public count: 22 unchanged + recreated media policy = **23** | As deployed |
 
 Verification: V4 (counts 23/3; dropped names absent).
 
 ### 1.5 Storage bucket
 
 Deployed: `sonkha-media`, `public=false`, `file_size_limit=26214400`, MIME jpeg/png/webp/heic/heif. Baseline §22 inserts identical row (`ON CONFLICT DO UPDATE` self-healing). Verification: V8.
+
+**Storage policy conditions — baseline (deployed parity) → forward (audited 2026-12-25, text-compared).** All three policies are scoped `bucket_id='sonkha-media'`; object paths are `events/<event_id>/<file>`, so folder segment `[2]` is the owning event and `[1]` must be `'events'` (INSERT). Resulting access:
+
+| Operation | Owner condition (auth.uid() = event owner) | Manager condition (membership on folder event) | Other branch |
+|---|---|---|---|
+| SELECT "Storage read access" | ✔ folder event's `owner_id = auth.uid()` | `can_view_album OR can_download_photos` | Baseline only: public branch (accepted contribution in a `public` event). **Forward deletes this branch** |
+| INSERT "Storage upload access" | ✔ same owner test | `can_add_photos` | Pre-existing (unchanged): pending-upload slot exists with `storage_path = object name` and matching event |
+| DELETE "Storage delete access" | ✔ same owner test | `can_remove_photos` | none |
+
+**Qualification fix, no broadening (verified):** baseline/pre-existing SQL used unqualified `storage.foldername(name)` in 8 policy sites (read owner+manager, insert folder-check + owner + manager + pending, delete owner + manager). Inside the owner branches the innermost query is `FROM public.events e`, and `events` **has** a `name` column — so `name` bound to `events.name`, the owner test compared an event id to a folder parsed from the event's display name, and the owner branch could essentially never match (confirmed in the deployed `pg_policies` deparse, which renders `storage.foldername(e.name)`). The manager/pending branches worked because `event_memberships`/`contributions` have no `name` column, so resolution fell through to `storage.objects.name`. The baseline qualifies all 8 sites as `storage.foldername(storage.objects.name)`. This changes *name resolution only*, to the column the manager branches and the deployed deparse already used: **no new principal, bucket, folder condition, or visibility condition is introduced**, and the forward migration's owner/manager EXISTS blocks are **text-identical** to baseline (verified by normalized-text comparison) — the sole forward change is deleting the public SELECT branch, strictly narrowing access. Net effect: owner storage access becomes functional as originally intended in v3/deployed design; manager access is unchanged; anonymous/public access is reduced (forward).
 
 ### 1.6 Privileges (the Task 24 staging finding)
 
@@ -122,7 +133,7 @@ WHERE policyname IN ('Public events readable by all',
                      'Public can view accepted contributions',
                      'Media objects readable for visible events');
 
--- V5: function security flags          EXPECT: 4x prosecdef=t proconfig search_path= ; set_updated_at prosecdef=f
+-- V5: function security flags          EXPECT: 4 definers prosecdef=t with empty-search_path proconfig entry; set_updated_at prosecdef=f
 SELECT p.proname, p.prosecdef, p.proconfig
 FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace
 WHERE n.nspname='public'
@@ -173,13 +184,19 @@ GROUP BY 1 ORDER BY 1;
 
 ## 4. Rollback considerations
 
-**Golden rule:** staging rollback is cheap *today* (empty database, no application writer). Every lossy warning below grows teeth once data flows (B.3+). Rollback SQL is reproduced for founder-supervised execution only — **nothing here has been run**.
+**Golden rule:** staging rollback is cheap *today* (empty database, no application writer). Every lossy warning below grows teeth once data flows (B.3+). **Exact reverse SQL lives in `supabase/TA1B1_ROLLBACK_FORWARD.sql`** (R9→R1, reverse order, single transaction; grammar-validated, never executed; founder-approved execution only). The table below is its human-readable companion.
+
+**State that cannot safely be reconstructed by reverse SQL (explicit):**
+1. **Data** destroyed by the R6/R5/R4 table drops and R3/R2 column drops (counters, live sessions, lockouts, `uses`, `requesting_session_id`, `expires_at` values) — structure returns, data does not.
+2. **Bit-exact pre-forward ACL privilege letters** on tables: staging carried platform-assigned default grants (limited letter set, Task 24). R9 restores `GRANT ALL` to `anon, authenticated` and retains `service_role` ALL (superset for the trusted role). Bit-exactness would require capturing `pg_class.relacl`/`pg_default_acl` *before* applying forward — recommended if that fidelity is ever needed.
+3. **Pre-F9 default-privileges template detail**, including whether `PUBLIC` ever held an entry (unrecorded). R9 mirrors F9 for `anon`/`authenticated`/`service_role` and deliberately creates **no** PUBLIC default-privileges entry; the platform `ensure_rls` mechanism may still apply its own grants to future tables regardless of template.
+4. **Migration-history record**, if applied via CLI: reverse SQL does not delete the `supabase_migrations` history row; reconcile through the same apply route under founder supervision.
 
 ### 4.1 Forward-only rollback (undo file 2, keep baseline) — reverse order
 
 | Step | Reverse action | Data loss / risk |
 |---|---|---|
-| F9 | `GRANT ALL … TO anon, authenticated` (19 tables); reset default privileges by granting back / revoking service_role default | **Security regression:** restores anon/authed table grants. No data loss |
+| F9 | R9: `GRANT ALL … TO anon, authenticated` (19 tables; `service_role` ALL intentionally retained, `PUBLIC` intentionally not re-granted — see irreconstructible notes 1–2); default privileges: grant back to `anon, authenticated`, revoke `service_role` template grant | **Security regression:** restores anon/authed table grants. No data loss; ACL letter-set not bit-exact (note 1) |
 | F8 | `GRANT EXECUTE … TO anon, authenticated` (4 functions) | **Security regression:** reopens RPC surface to anon key. No data loss |
 | F7d | Recreate `"Storage read access"` with public-accepted branch | Privacy regression for public-event photos. No data loss |
 | F7c | Drop `"Organizers read media for their events"`; recreate deployed `"Media objects readable for visible events"` (with live/completed public branch) | Privacy regression (public metadata). No data loss |
@@ -211,3 +228,33 @@ This bundle must **never** be applied to production verbatim:
 2. **Antigravity final review:** no separate Antigravity review artifact was located in the repository or workspace at authoring time. This bundle rests on the Phase B.1 Assessment, the D1–D10 register (incl. Addendum 1), Task 21/24 captures, and the fresh 2026-12-25 policy/FK/default reads. If you hold an Antigravity review elsewhere, diff it against §3 before applying.
 3. **Apply route / migration-history decision** (§0 gate 3).
 4. **Storage owner-branch fix (§3.3):** confirm the intentional behaviour change (owner storage reads become functional).
+
+---
+
+## 6. Pre-application consistency audit (correction pass, 2026-12-25)
+
+Textual audit of the actual SQL files against this document and V1–V9. No SQL was executed against any database; production was not accessed in this pass.
+
+**Index reconciliation (item 1).** Actual `CREATE INDEX` statements: baseline **11**, forward **7** (`idx_guest_recoveries_expires`, `idx_guest_sessions_expires`, `idx_recovery_attempts_expires`, `idx_organizer_sessions_user`, `idx_organizer_sessions_expires`, `idx_organizer_sessions_idle_expires`, `idx_rate_limits_blocked`). Named `idx_*` total corrected **17 → 18** in §1.3 (draft error was documentary only; no index added or removed). Total public indexes corrected/confirmed: **49** (baseline 37 = 11 named + 16 PK + 10 unique; forward +12 = 7 named + 3 PK + 2 unique). Index-listing query hardened from `LIKE 'idx_%'` (underscore wildcard) to `strpos(indexname,'idx_')=1`.
+
+**Rollback completeness (item 2).** Exact reverse SQL now provided in `TA1B1_ROLLBACK_FORWARD.sql` (R9 grants/default-privileges → R8 EXECUTE grants → R7 baseline policies → R6/R5/R4 drops → R3/R2 column drops → R1 visibility default), grammar-validated. Irreconstructible state is enumerated in §4 (data, ACL letter-set, default-privileges template/PUBLIC entry, CLI history row).
+
+**Storage policy (item 3).** Baseline vs forward SELECT policy text-compared: owner and manager EXISTS conditions **identical**; forward removes only the public-accepted branch. Qualification sites in baseline: 8 (read ×2, insert ×3 + folder check, delete ×2), all `storage.objects.name`, zero unqualified remain. Conditions documented in §1.5. Conclusion: bug fixed for owners, manager access unchanged, no broadening anywhere (forward SELECT strictly narrower than baseline/deployed).
+
+**V1–V9 audit (item 4), expectation-by-expectation vs actual SQL text:**
+
+| Check | Result | Basis |
+|---|---|---|
+| V1 tables/RLS 19/19 | ✅ textual | Baseline 16 `CREATE TABLE` + 16 `ENABLE RLS`; forward +3/+3 |
+| V2 columns/defaults | ✅ textual | F1 `SET DEFAULT 'private'`; F2 `requesting_session_id` (→NOT NULL, no default) + `uses … DEFAULT 0`; F3 `expires_at` nullable; baseline PK defaults `gen_random_uuid()` |
+| V3 unique key | ✅ textual | `guest_recoveries_event_phone_session_key UNIQUE(event_id, phone_number_hash, requesting_session_id)` in F2 |
+| V4 policies 23 + 3 | ✅ textual | Baseline 28 (25+3); forward drops 2 public, recreates media (renamed) + storage-read → 23+3; dropped names absent |
+| V5 function flags | ✅ textual | 4 `SECURITY DEFINER SET search_path=''` bodies verbatim (except uuid fn); `set_updated_at` INVOKER |
+| V6 EXECUTE privileges | ✅ textual | F8 REVOKE/GRANT signatures byte-match baseline function identity args (all 4 verified) |
+| V7 table grants | ✅ textual | F9 REVOKE/GRANT lists identical, 19 tables both sides |
+| V8 bucket | ✅ textual | Baseline §22 insert matches deployed row |
+| V9 new-table columns 9/13/4 | ✅ textual | Column lines counted in F4/F5/F6 definitions |
+
+**Empty-staging order audit.** Baseline internal order is dependency-safe on an empty database: `set_updated_at()` (§2) precedes triggers; tables in FK order (`profiles→events→…→contributions→payments`, `media_objects` before `contributions`); indexes (§18) after tables; function bodies (§19) after the tables their `%ROWTYPE` declarations reference; grants (§20) after functions; RLS/policies (§21) and storage (§22) last. Forward order likewise: F1–F3 alter baseline tables; F4/F5 FKs reference `events`/`profiles`; F4 trigger uses baseline `set_updated_at()`; F7 policies reference existing tables/functions; F8 references baseline functions with exact signatures; F9 references all 19 tables (16 baseline + 3 forward, created earlier in the same file). Platform prerequisites are Supabase-standard schemas/roles (`auth.users`, `auth.uid()`, `storage.buckets/objects`, roles `anon`/`authenticated`/`service_role`/`postgres`) present on any fresh Supabase project, staging included. Single-transaction `BEGIN/COMMIT` in each file (no `CONCURRENTLY`) makes each file atomic.
+
+**Migration-history independence.** Neither file reads or writes `supabase_migrations` history, and the baseline is standalone on an empty database (full v3-grade definitions; `IF NOT EXISTS`/`OR REPLACE`/`DROP … IF EXISTS`/`ON CONFLICT` throughout — re-runnable). Two cautions, both already gated in §0: (a) if the superseded v1/v2 files were applied first, `IF NOT EXISTS` would skip upgrades and mask drift — hence “apply only this bundle, to empty staging”; (b) the forward file is intentionally **single-run** (plain `ADD COLUMN`/`CREATE TABLE`); a second run fails cleanly inside its transaction and rolls back, after which V1–V9 (not file presence) are the source of truth for “applied”. Recording history remains the chosen apply route's responsibility (gate 3) — the bundle itself depends on no unrecorded history.
